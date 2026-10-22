@@ -1,0 +1,20 @@
+dependencies:
+  dptechnics/walter-modem:
+    component_hash: 7ee4b3247ca03ab9bb06255a4c586e8e0571d9241464464916dd1673c61a992c
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s3
+    version: 1.6.0
+  idf:
+    source:
+      type: idf
+    version: 6.1.0
+direct_dependencies:
+- dptechnics/walter-modem
+- idf
+manifest_hash: 9a77282ba4d77836f5d86143c23085c1b05b80567675bdb54f04a4a1331b59f2
+target: esp32s3
+version: 3.0.0
