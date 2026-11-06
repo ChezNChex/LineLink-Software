@@ -2,12 +2,13 @@
 #include <string>
 #include <cstring>
 #include <vector>
-
+#include <ctime>
 
 static constexpr const char* INITIALIZE = "Initialization";
 static constexpr const char* PROCESS = "Process";
 static constexpr const char* RESULT = "Result";
 static constexpr const char* TAG = "ERROR";
+static constexpr const char* CLOCK = "CLOCK";
 
 static volatile bool http_response_received = false;
 static volatile bool http_request_failed = false;
@@ -234,7 +235,22 @@ bool httpPost(const char* path, const uint8_t* body, size_t bodyLen,
   return true;
 }
 
-void parseData(std::string data, std::vector<std::string>& routes, std::vector<std::string>& etas) {
+void parseData(std::string data, busArray& array) {
+  
+  setenv("TZ", "CST6CDT", 1);
+  tzset();
+  time_t now;
+  time(&now);
+  struct tm * timeinfo;
+  timeinfo = localtime(&now);
+  char currHour[64];
+  strftime(currHour, sizeof(currHour), "%H", timeinfo);
+  char currMin[64];
+  strftime(currMin, sizeof(currMin), "%M", timeinfo);
+  std::string hou = currHour;
+  std::string min = currMin;
+  int current = (stoi(hou) * 60) + stoi(min);
+
   int count = 0;
   size_t pos = 0;
   size_t start = -1;
@@ -243,9 +259,8 @@ void parseData(std::string data, std::vector<std::string>& routes, std::vector<s
   std::string route;
   std::string eta;
 
-  routes.clear();
-  etas.clear();
-  while (count < 9) {
+  array.clear();
+  while (pos != -1) {
     // Find all Route cells
     pos = data.find("<div class=\"route-abbr", pos);
     if (pos == -1) break;
@@ -262,15 +277,67 @@ void parseData(std::string data, std::vector<std::string>& routes, std::vector<s
     // Extract the time
     start = data.find(">", pos) + 3;
     end = data.find("M", start) + 1;
+    if (end == -1 || end - start >= 12) break;
     eta = data.substr(start, end - start);
  
-    ESP_LOGI(PROCESS, "Route: %s, ETA: %s", route.c_str(), eta.c_str());
-    routes.push_back(route);
-    etas.push_back(eta);
-
+    
+    int hours = 0;
+    int minutes = 0;
+    std::string M = eta.substr(eta.size() - 2, 1);
+    if (M == "P") {
+    hours += 12;
+    }
+    size_t ptr = eta.find(":");
+    if (ptr == -1) break;
+    hours += stoi(eta.substr(0, ptr));
+    minutes = stoi(eta.substr(ptr + 1, 2)) + (hours * 60);
+    ESP_LOGI(PROCESS, "Route: %s, ETA: %d Minutes Away", route.c_str(), (minutes - current));
+    if ((minutes - current) >= 0){
+      array.setEntry(route, (minutes - current));
+    }
     pos = end;
     count++;
   }
+}
+
+static void clockCallback(const WalterModemRsp* rsp, void* args)
+{
+    if (rsp->result != WALTER_MODEM_STATE_OK) {
+        ESP_LOGE(CLOCK, "Failed to get modem clock");
+        return;
+    }
+
+    if (rsp->type != WALTER_MODEM_RSP_DATA_TYPE_CLOCK) {
+        ESP_LOGE(CLOCK, "Unexpected response type");
+        return;
+    }
+
+    const WalterModemClockInfo& clock = rsp->data.clock;
+
+    // Update ESP32 system clock.
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(clock.epochTime);
+    tv.tv_usec = 0;
+
+    if (settimeofday(&tv, nullptr) != 0) {
+        ESP_LOGE(CLOCK, "Failed to set system clock");
+        return;
+    }
+
+    ESP_LOGI(CLOCK, "System clock synchronized!");
+    ESP_LOGI(CLOCK, "Epoch: %lld",
+             static_cast<long long>(clock.epochTime));
+
+    // Display UTC time.
+    time_t now = static_cast<time_t>(clock.epochTime);
+
+    struct tm utc;
+    gmtime_r(&now, &utc);
+
+    char buffer[32];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &utc);
+
+    ESP_LOGI(CLOCK, "UTC: %s", buffer);
 }
 
 bool modemSetup(){
@@ -298,14 +365,15 @@ bool modemSetup(){
       ESP_LOGE(TAG, "Failed to register to network");
       return false;
     }
+    static WalterModemRsp clockResponse;
+    modem.getClock(&clockResponse, clockCallback, nullptr);
     return true;
 }
 
-void getData(std::vector<std::string>& routes, std::vector<std::string>& etas) {
+void getData(busArray& array) {
     //if(!httpGet(HTTP_GET_ENDPOINT)) {
     //  ESP_LOGE(TAG, "HTTP GET failed");
     //}
-    //const char jsonBody[] = "{\"stop\":{\"StopId\":411},\"selectedRoutes\":[{\"RouteId\":21},{\"RouteId\":2021},{\"RouteId\":2022}]}";
     const char jsonBody[] = "{\"stop\":{\"StopId\":411}}";
     if(!httpPost(HTTP_POST_ENDPOINT, (const uint8_t*) jsonBody, strlen(jsonBody),
                  "application/json")) {
@@ -314,14 +382,5 @@ void getData(std::vector<std::string>& routes, std::vector<std::string>& etas) {
     vTaskDelay(pdMS_TO_TICKS(10000));
     std::string data ((char*)in_buf);
     vTaskDelay(pdMS_TO_TICKS(3000));
-    parseData(data, routes, etas);
-
-
-    //vTaskDelay(pdMS_TO_TICKS(10000));
-    for (std::vector<std::string>::iterator it = routes.begin(); it != routes.end(); ++it) {
-      ESP_LOGI(RESULT, "Route: %s", (*it).c_str());
-    }
-    for (std::vector<std::string>::iterator it = etas.begin(); it != etas.end(); ++it) {
-      ESP_LOGI(RESULT, "ETA: %s", (*it).c_str());
-    }
+    parseData(data, array);
 }

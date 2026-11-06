@@ -5,6 +5,8 @@
 #include <string>
 #include <cstring>
 #include <vector>
+#include <ctime>
+#include "busEntry.h"
 
 #define HTTP_PORT 80
 #define HTTP_HOST "bus.wichitatransit.org"
@@ -15,4 +17,5 @@
 #define MAX_BUFFER_SIZE 20000
 
 bool modemSetup();
-void getData(std::vector<std::string>& routes, std::vector<std::string>& etas);
+void getData(busArray& array);
+void espPrint(char chr);
