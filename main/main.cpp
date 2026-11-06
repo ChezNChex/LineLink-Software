@@ -8,7 +8,7 @@
 
 busArray array;
 
-char hour_buffer[2];
+char hour_buffer[4];
 char day_buffer[10];
 std::string hour_string;
 std::string day;
@@ -34,13 +34,12 @@ extern "C" void app_main(void)
     //Running Logic
     while(true) {
         getData(array);
-        for (int i = 0; i < array.size(); i++) {
-            ESP_LOGI("Result", "Route: %s, ETA: %d", array.getRoute(i).c_str(), array.getETA(i));
-        }
 
         //Sort entries
         array.sort();
-
+        for (int i = 0; i < array.size(); i++){
+            ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
+        }
         //Implement Display
    
 
@@ -48,7 +47,7 @@ extern "C" void app_main(void)
         strftime(hour_buffer, sizeof(hour_buffer), "%H", timeinfo);
         hour_string = hour_buffer;
         hour = stoi(hour_string);
-        strftime(day_buffer, sizeof(day_buffer), "A", timeinfo);
+        strftime(day_buffer, sizeof(day_buffer), "%A", timeinfo);
         day = day_buffer;
         if (day == "Sunday") {
                                 // Temporary Solution for run time on Sunday
@@ -60,8 +59,10 @@ extern "C" void app_main(void)
             timer = 600000;     // 10 Minutes
         } else if (array.getETA(0) >= 10) {
             timer = 180000;     // 3 Minutes
-        } else if (array.getETA(0) >= 0) {
+        } else if (array.getETA(0) >= 5) {
             timer = 120000;     // 2 Minutes
+        } else if (array.getETA(0) >= 0) {
+            timer = 60000;      // 1 Minute
         } else {  
             esp_restart();
         }
