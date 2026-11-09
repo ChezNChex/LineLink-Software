@@ -4,6 +4,11 @@
 #include <ctime>
 #include <algorithm>
 #include "modemSetup.h"
+#include "display.h"
+#include "esp32-hal.h"   // initArduino()
+
+// TEST: fixed fetch interval while testing the display (his dynamic timer is bypassed below)
+static const int TEST_FETCH_MS = 60000;
 
 
 busArray array;
@@ -19,6 +24,8 @@ int timer;
 extern "C" void app_main(void)
 {
     //Display Initialization
+    initArduino();      // TEST: Arduino core is needed by the display library
+    displayBegin();     // TEST: shows "LOADING"
 
     //Modem Code
     if(!modemSetup()) {
@@ -42,6 +49,7 @@ extern "C" void app_main(void)
         array.sort();
 
         //Implement Display
+        displayBuses(array);   // TEST
    
 
         // Dynamic Timer
@@ -66,7 +74,7 @@ extern "C" void app_main(void)
             esp_restart();
         }
         ESP_LOGI("Result", "Timer = %d", timer);
-        vTaskDelay(pdMS_TO_TICKS(timer));
+        vTaskDelay(pdMS_TO_TICKS(TEST_FETCH_MS));   // TEST: was vTaskDelay(pdMS_TO_TICKS(timer));
     }
     esp_restart();
 }
