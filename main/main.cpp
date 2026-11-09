@@ -8,7 +8,7 @@
 
 busArray array;
 
-char hour_buffer[2];
+char hour_buffer[4];
 char day_buffer[10];
 std::string hour_string;
 std::string day;
@@ -48,7 +48,7 @@ extern "C" void app_main(void)
         strftime(hour_buffer, sizeof(hour_buffer), "%H", timeinfo);
         hour_string = hour_buffer;
         hour = stoi(hour_string);
-        strftime(day_buffer, sizeof(day_buffer), "A", timeinfo);
+        strftime(day_buffer, sizeof(day_buffer), "%A", timeinfo);
         day = day_buffer;
         if (day == "Sunday") {
                                 // Temporary Solution for run time on Sunday
