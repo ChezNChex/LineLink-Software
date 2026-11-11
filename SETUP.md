@@ -85,4 +85,14 @@ The Pervasive Display libraries were written for Arduino and trigger warnings
 that ESP-IDF treats as errors. This is already handled in the repo: each library's
 `CMakeLists.txt` sets `-Wno-error`, and the top-level `CMakeLists.txt` sets
 `-Wno-error=cpp` for the libraries' `#warning` lines. If you replace a library
-with a newer version, keep its `CMakeLists.txt`.
+with a newer version, keep its `CMakeLists.txt`, and re-apply the one-word
+patch in `PDLS_Basic/src/Screen_EPD.h` (`final` removed from `class Screen_EPD`;
+see `components/display/README.md`).
+
+### PSRAM
+
+`sdkconfig.defaults` enables the ESP32-S3's 2 MB PSRAM (`CONFIG_SPIRAM=y`,
+quad, 80 MHz, `CONFIG_SPIRAM_USE_MALLOC=y`). The display's 184 KB of frame
+buffers live there. Don't disable it. `sdkconfig` itself is not in git; if
+yours was generated before this file existed, delete it (or run
+`idf.py fullclean`) and rebuild so the defaults are applied.
