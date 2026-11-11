@@ -37,3 +37,16 @@ int busArray::size() {
 void busArray::sort(){
     std::sort(Array.begin(), Array.end(), [](const busEntry& a, const busEntry& b) {return a.eta < b.eta;});
 }
+
+void busArray::update(){
+    for (std::vector<busEntry>::iterator it = Array.begin(); it != Array.end(); it++){
+        it->eta -= 1;
+        if (it->eta <= -1){
+            std::vector<busEntry> newArray (Array.begin() + 1, Array.end());
+            Array.clear();
+            Array.assign(newArray.begin(), newArray.end());
+            it = Array.begin();
+            it->eta -= 1;
+        }
+    }
+}

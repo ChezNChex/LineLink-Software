@@ -8,13 +8,24 @@
 
 busArray array;
 
-char hour_buffer[4];
-char day_buffer[10];
-std::string hour_string;
 std::string day;
 int hour;
 
-int timer;
+int counter = 0;
+int dataCounter = 0;
+
+
+void getTime(int& hour, std::string& day, tm* timeinfo){
+    char hour_buffer[4];
+    char day_buffer[10];
+    std::string hour_string;
+
+    strftime(hour_buffer, sizeof(hour_buffer), "%H", timeinfo);
+    hour_string = hour_buffer;
+    hour = stoi(hour_string);
+    strftime(day_buffer, sizeof(day_buffer), "%A", timeinfo);
+    day = day_buffer;
+}
 
 extern "C" void app_main(void)
 {
@@ -22,7 +33,6 @@ extern "C" void app_main(void)
 
     //Modem Code
     if(!modemSetup()) {
-        vTaskDelay(pdMS_TO_TICKS(30000));
         esp_restart();
     } 
 
@@ -30,44 +40,43 @@ extern "C" void app_main(void)
     time(&now);
     struct tm * timeinfo;
     timeinfo = localtime(&now);
-
+    
     //Running Logic
     while(true) {
-        getData(array);
-
-        //Sort entries
-        array.sort();
-        for (int i = 0; i < array.size(); i++){
-            ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
+        if (counter >= dataCounter){
+            getData(array);
+            array.sort();
+            for (int i = 0; i < array.size(); i++){
+                ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
+            }
+            getTime(hour, day, timeinfo);
+            if (day == "Sunday") {
+                                    // Temporary Solution for run time on Sunday
+                dataCounter = 1440;   // 24 Hours
+            } else if (hour < 4 || hour > 22) {
+                                    // Temporary Solution for run time outside of bus transit operation
+                dataCounter = 360;   // 6 Hours
+            } else if (array.getETA(0) >= 15) {
+                dataCounter = 10;     // 10 Minutes
+            } else if (array.getETA(0) >= 10) {
+                dataCounter = 3;     // 3 Minutes
+            } else if (array.getETA(0) >= 5) {
+                dataCounter = 2;     // 2 Minutes
+            } else if (array.getETA(0) >= 0) {
+                dataCounter = 1;      // 1 Minute
+            } else {  
+                esp_restart();
+            }
+            counter = 0;
+        } else {
+            array.update();
         }
+
         //Implement Display
-   
+        // Display(array)
 
-        // Dynamic Timer
-        strftime(hour_buffer, sizeof(hour_buffer), "%H", timeinfo);
-        hour_string = hour_buffer;
-        hour = stoi(hour_string);
-        strftime(day_buffer, sizeof(day_buffer), "%A", timeinfo);
-        day = day_buffer;
-        if (day == "Sunday") {
-                                // Temporary Solution for run time on Sunday
-            timer = 86400000;   // 24 Hours
-        } else if (hour < 4 || hour > 22) {
-                                // Temporary Solution for run time outside of bus transit operation
-            timer = 21600000;   // 6 Hours
-        } else if (array.getETA(0) >= 15) {
-            timer = 600000;     // 10 Minutes
-        } else if (array.getETA(0) >= 10) {
-            timer = 180000;     // 3 Minutes
-        } else if (array.getETA(0) >= 5) {
-            timer = 120000;     // 2 Minutes
-        } else if (array.getETA(0) >= 0) {
-            timer = 60000;      // 1 Minute
-        } else {  
-            esp_restart();
-        }
-        ESP_LOGI("Result", "Timer = %d", timer);
-        vTaskDelay(pdMS_TO_TICKS(timer));
+        counter += 1;
+        vTaskDelay(pdMS_TO_TICKS(60000));
     }
     esp_restart();
 }

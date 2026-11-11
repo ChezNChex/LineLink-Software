@@ -16,4 +16,5 @@ class busArray{
     void clear();
     int size();
     void sort();
+    void update();
 };
