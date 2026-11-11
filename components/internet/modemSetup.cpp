@@ -16,7 +16,7 @@ static volatile bool http_request_failed = false;
 WalterModem modem;
 WalterModemRsp rsp = {};
 static char in_buf[MAX_BUFFER_SIZE];
-
+size_t bytesUsed = 0;
 
 bool lteConnected()
 {
@@ -176,7 +176,7 @@ static void myHTTPEventHandler(WMHTTPEventType event, const WMHTTPEventData* dat
       http_response_received = true;
       ESP_LOGI(RESULT, "Received message for profile %d (%u bytes): %s", data->profile_id,
                data->data_len, in_buf);
-      
+      bytesUsed += data->data_len;
     } else {
       ESP_LOGI(TAG, "Could not receive HTTP message for profile %d", data->profile_id);
       http_request_failed = true;
@@ -383,4 +383,8 @@ void getData(busArray& array) {
     std::string data ((char*)in_buf);
     vTaskDelay(pdMS_TO_TICKS(3000));
     parseData(data, array);
+}
+
+int receiveDataUsage(){
+  return bytesUsed;
 }
