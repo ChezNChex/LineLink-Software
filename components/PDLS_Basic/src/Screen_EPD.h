@@ -75,7 +75,10 @@
 /// @note All commands work on the frame-buffer,
 /// to be displayed on screen with flush()
 ///
-class Screen_EPD final : public hV_Screen_Buffer
+// LineLink: `final` removed so components/display can derive a class that
+// exposes the driver's normal (slow) update, which flush() never uses for the
+// 11.98" KS panel. Re-apply this one-word change if the library is updated.
+class Screen_EPD : public hV_Screen_Buffer
 {
   public:
     ///
