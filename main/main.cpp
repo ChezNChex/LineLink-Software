@@ -4,7 +4,12 @@
 #include <ctime>
 #include <algorithm>
 #include "modemSetup.h"
-
+#include "display.h"
+#include "display_adapter.h"
+#include "esp32-hal.h"   // initArduino()
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "esp_log.h"
 
 busArray array;
 
@@ -13,7 +18,6 @@ int hour;
 
 int counter = 0;
 int dataCounter = 0;
-
 
 void getTime(int& hour, std::string& day, tm* timeinfo){
     char hour_buffer[4];
@@ -30,6 +34,7 @@ void getTime(int& hour, std::string& day, tm* timeinfo){
 extern "C" void app_main(void)
 {
     //Display Initialization
+    initArduino();      // TEST: Arduino core is needed by the display library
 
     //Modem Code
     if(!modemSetup()) {
@@ -73,7 +78,15 @@ extern "C" void app_main(void)
         }
 
         //Implement Display
-        // Display(array)
+        // TEST
+        DisplayBoard board;
+        if (boardFromBuses(array, board)) {
+            displayBoard(board);
+        }
+        if (!displayIsHealthy()) {
+            ESP_LOGE("display", "panel stuck, rebooting");
+            esp_restart();
+        }
 
         counter += 1;
         vTaskDelay(pdMS_TO_TICKS(60000));
