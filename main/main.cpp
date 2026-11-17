@@ -4,6 +4,7 @@
 #include <ctime>
 #include <algorithm>
 #include "modemSetup.h"
+#include "SD_Logging.h"
 #include "display.h"
 #include "display_adapter.h"
 #include "esp32-hal.h"   // initArduino()
@@ -15,9 +16,31 @@ busArray array;
 
 std::string day;
 int hour;
+int minute;
+int currentMin = -1;
+std::string timeStamp;
 
 int counter = 0;
 int dataCounter = 0;
+
+static void displayDemo()
+{
+    displayInit();
+    displayMessage("CONNECTING");
+    displayTestForceSlow(false);
+}
+
+static void updateDisplay(){
+    DisplayBoard board;
+    if (boardFromBuses(array, board)) {
+        displayBoard(board);
+    }
+    if (!displayIsHealthy()) {
+        ESP_LOGE("display", "panel stuck, rebooting");
+        SDClose();
+        esp_restart();
+    }
+}
 
 void getTime(int& hour, std::string& day, tm* timeinfo){
     char hour_buffer[4];
@@ -31,21 +54,37 @@ void getTime(int& hour, std::string& day, tm* timeinfo){
     day = day_buffer;
 }
 
+void getCurrentMinute(int& min, tm* timeinfo){
+    char min_buffer[6];
+    std::string min_string;
+
+    strftime(min_buffer, sizeof(min_buffer), "%M", timeinfo);
+    min_string = min_buffer;
+    min = stoi(min_string);
+}
+
+void getTimeStamp(std::string& timeStamp, tm* timeinfo){
+    char buffer[100];
+    strftime(buffer, sizeof(buffer), "%c", timeinfo);
+    timeStamp = buffer;
+}
+
 extern "C" void app_main(void)
 {
     //Display Initialization
     initArduino();      // TEST: Arduino core is needed by the display library
+    displayDemo();
 
     //Modem Code
     if(!modemSetup()) {
         esp_restart();
     } 
-
+    //SDInitialize();
     time_t now;
     time(&now);
     struct tm * timeinfo;
     timeinfo = localtime(&now);
-    
+    getCurrentMinute(minute, timeinfo);
     //Running Logic
     while(true) {
         if (counter >= dataCounter){
@@ -70,26 +109,26 @@ extern "C" void app_main(void)
             } else if (array.getETA(0) >= 0) {
                 dataCounter = 1;      // 1 Minute
             } else {  
-                esp_restart();
+                ESP_LOGI("RESULT", "NO ARRIVING BUS DETECTED");
+                dataCounter = 1;    // No bus detected
             }
+            updateDisplay();        // Display Update on Data Received
+            getTimeStamp(timeStamp, timeinfo);
+            fileWrite(timeStamp);
+            fileWrite(array);
+            fileWrite(receiveDataUsage());
             counter = 0;
         } else {
             array.update();
+            vTaskDelay(pdMS_TO_TICKS(1000));
         }
-
-        //Implement Display
-        // TEST
-        DisplayBoard board;
-        if (boardFromBuses(array, board)) {
-            displayBoard(board);
+        getCurrentMinute(minute, timeinfo);
+        if (currentMin != minute){
+            updateDisplay();        // Minute Refresh Display Update
+            currentMin = minute;
+            counter += 1;
         }
-        if (!displayIsHealthy()) {
-            ESP_LOGE("display", "panel stuck, rebooting");
-            esp_restart();
-        }
-
-        counter += 1;
-        vTaskDelay(pdMS_TO_TICKS(60000));
     }
+    SDClose();
     esp_restart();
 }

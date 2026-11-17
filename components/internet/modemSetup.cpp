@@ -324,7 +324,7 @@ static void clockCallback(const WalterModemRsp* rsp, void* args)
         return;
     }
 
-    ESP_LOGI(CLOCK, "System clock synchronized!");
+    ESP_LOGI(CLOCK, "System clock synchronized");
     ESP_LOGI(CLOCK, "Epoch: %lld",
              static_cast<long long>(clock.epochTime));
 
@@ -381,10 +381,11 @@ void getData(busArray& array) {
     }
     vTaskDelay(pdMS_TO_TICKS(10000));
     std::string data ((char*)in_buf);
-    vTaskDelay(pdMS_TO_TICKS(3000));
     parseData(data, array);
 }
 
 int receiveDataUsage(){
-  return bytesUsed;
+  int out = bytesUsed;
+  bytesUsed = 0;
+  return out;
 }

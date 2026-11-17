@@ -1,3 +1,3 @@
 idf_component_register(SRCS "main.cpp"
                     INCLUDE_DIRS "."
-                    REQUIRES internet data display arduino-esp32)
+                    REQUIRES internet display SD_Card arduino-esp32)

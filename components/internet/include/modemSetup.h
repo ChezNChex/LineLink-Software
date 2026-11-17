@@ -7,6 +7,9 @@
 #include <vector>
 #include <ctime>
 #include "busEntry.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #define HTTP_PORT 80
 #define HTTP_HOST "bus.wichitatransit.org"
