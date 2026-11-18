@@ -11,12 +11,13 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 
 busArray array;
 
 std::string day;
 int hour;
-int minute;
+int second;
 int currentMin = -1;
 std::string timeStamp;
 
@@ -54,19 +55,25 @@ void getTime(int& hour, std::string& day, tm* timeinfo){
     day = day_buffer;
 }
 
-void getCurrentMinute(int& min, tm* timeinfo){
-    char min_buffer[6];
-    std::string min_string;
+void nextMinute(int& secTil, tm* timeinfo){
+    char sec_buffer[10];
+    std::string sec_string;
 
-    strftime(min_buffer, sizeof(min_buffer), "%M", timeinfo);
-    min_string = min_buffer;
-    min = stoi(min_string);
+    strftime(sec_buffer, sizeof(sec_buffer), "%S", timeinfo);
+    sec_string = sec_buffer;
+    secTil = stoi(sec_string);
 }
 
 void getTimeStamp(std::string& timeStamp, tm* timeinfo){
     char buffer[100];
     strftime(buffer, sizeof(buffer), "%c", timeinfo);
     timeStamp = buffer;
+}
+
+void sleep(int second, tm* timeinfo){
+    nextMinute(second, timeinfo);
+    esp_sleep_enable_timer_wakeup((61 - second) * 1000000);     // Sleep timer til next minute + 1 second buffer
+    esp_light_sleep_start();                                    // Start light sleep and wake after timer ends
 }
 
 extern "C" void app_main(void)
@@ -79,12 +86,14 @@ extern "C" void app_main(void)
     if(!modemSetup()) {
         esp_restart();
     } 
-    //SDInitialize();
+
+    SDInitialize();
+
     time_t now;
     time(&now);
     struct tm * timeinfo;
     timeinfo = localtime(&now);
-    getCurrentMinute(minute, timeinfo);
+
     //Running Logic
     while(true) {
         if (counter >= dataCounter){
@@ -120,15 +129,21 @@ extern "C" void app_main(void)
             counter = 0;
         } else {
             array.update();
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            updateDisplay();
         }
-        getCurrentMinute(minute, timeinfo);
-        if (currentMin != minute){
-            updateDisplay();        // Minute Refresh Display Update
-            currentMin = minute;
-            counter += 1;
+        if (displayWaitIdle(60000)){
+            sleep(second, timeinfo);
+        } else {
+            if (!displayIsHealthy()) {
+                ESP_LOGE("display", "panel stuck, rebooting");
+                SDClose();
+                displayPowerOff();
+                esp_restart();
+            }
         }
+        counter += 1;
     }
     SDClose();
+    displayPowerOff();
     esp_restart();
 }
