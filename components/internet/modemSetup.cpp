@@ -389,3 +389,7 @@ int receiveDataUsage(){
   bytesUsed = 0;
   return out;
 }
+
+void modemLightSleep(int sec, bool sleep){
+  modem.sleep(sec, sleep);
+}

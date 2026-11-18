@@ -107,7 +107,7 @@ bool fileWrite(std::string& data){
     }
     File log = SD_MMC.open(LOG, FILE_WRITE);
     if (log) {
-        log.printf("%s", data.c_str());
+        log.printf("%s\n", data.c_str());
         return true;
     }
     return false;       // Failed to find or create file

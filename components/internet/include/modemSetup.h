@@ -23,3 +23,4 @@ bool modemSetup();
 void getData(busArray& array);
 void espPrint(char chr);
 int receiveDataUsage();
+void modemLightSleep(int sec, bool sleep);

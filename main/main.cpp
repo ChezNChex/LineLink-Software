@@ -27,8 +27,9 @@ int dataCounter = 0;
 static void displayDemo()
 {
     displayInit();
+    displayTestForceSlow(false);        // Temporary until temperature sensor reading code is implemented
+    //displaySetTemperature(temp);
     displayMessage("CONNECTING");
-    displayTestForceSlow(false);
 }
 
 static void updateDisplay(){
@@ -70,8 +71,9 @@ void getTimeStamp(std::string& timeStamp, tm* timeinfo){
     timeStamp = buffer;
 }
 
-void sleep(int second, tm* timeinfo){
+void lightSleep(int second, tm* timeinfo){
     nextMinute(second, timeinfo);
+    modemLightSleep(second, true);                              // Set modem to light sleep
     esp_sleep_enable_timer_wakeup((61 - second) * 1000000);     // Sleep timer til next minute + 1 second buffer
     esp_light_sleep_start();                                    // Start light sleep and wake after timer ends
 }
@@ -84,6 +86,8 @@ extern "C" void app_main(void)
 
     //Modem Code
     if(!modemSetup()) {
+        displayMessage("CONNECTION FAILED. RESTARTING");
+        displayPowerOff();
         esp_restart();
     } 
 
@@ -106,9 +110,11 @@ extern "C" void app_main(void)
             if (day == "Sunday") {
                                     // Temporary Solution for run time on Sunday
                 dataCounter = 1440;   // 24 Hours
+                //esp_deep_sleep(86400000000);  // Deep Sleep for 24 hours
             } else if (hour < 4 || hour > 22) {
                                     // Temporary Solution for run time outside of bus transit operation
                 dataCounter = 360;   // 6 Hours
+                //esp_deep_sleep(21600000000);  // Deep Sleep for 6 hours
             } else if (array.getETA(0) >= 15) {
                 dataCounter = 10;     // 10 Minutes
             } else if (array.getETA(0) >= 10) {
@@ -132,7 +138,7 @@ extern "C" void app_main(void)
             updateDisplay();
         }
         if (displayWaitIdle(60000)){
-            sleep(second, timeinfo);
+            lightSleep(second, timeinfo);            // Set ESP32 to light sleep
         } else {
             if (!displayIsHealthy()) {
                 ESP_LOGE("display", "panel stuck, rebooting");
