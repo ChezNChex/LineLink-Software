@@ -71,12 +71,12 @@ void lightSleep(tm* timeinfo){
     localtime_r(&now, timeinfo);
 
     int second = timeinfo->tm_sec;
-    int next = 59 - second;
+    int next = 60 - second;
 
     ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(next) * 1000000UL));
     getTimeStamp(timeStamp, timeinfo);
     ESP_LOGI("MAIN", "Time Stamp: %s", timeStamp.c_str());
-    ESP_LOGI("SLEEP", "sleep time: %d seconds", 61 - second);
+    ESP_LOGI("SLEEP", "sleep time: %d seconds", 60 - second);
     //modemLightSleep(next, true);                              // Set modem to light sleep (might need modem for time)
     esp_light_sleep_start();                                    // Start light sleep and wake after timer ends
     
