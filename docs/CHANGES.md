@@ -6,7 +6,7 @@ Date: 2026-11-18. Compared against commit `e7f08c1` ("Version 2"). On branch `v3
 
 | Part | Status |
 | --- | --- |
-| Departure parser, sleep schedule, settings, JSON helpers | **Tested** on a PC: 304 checks (including the charger arithmetic and safety limits) (`tests/host`), plus a reviewer's fuzzing (about 1 million parses, no memory errors) and a comparison against all 1,143 live stop pages. |
+| Departure parser, sleep schedule, settings, JSON helpers | **Tested** on a PC: 321 checks (including the charger arithmetic and safety limits) (`tests/host`), plus a reviewer's fuzzing (about 1 million parses, no memory errors) and a comparison against all 1,143 live stop pages. |
 | Gateway | **Tested**: 31 unit tests; reviewers also ran it locally with the simulator, the control page in a browser, and connection floods. |
 | Dashboard queries | **Tested**: all 35 queries run against simulated and deliberately awkward data. |
 | Dashboard in Grafana, Docker Compose stack | **Not run.** No Docker on this machine. The panels have never been rendered. |
@@ -40,6 +40,7 @@ New in the merge:
 - Light sleep is the default while the display is enabled; off-hours and failure backoff still use deep sleep with the panel off. This raises the power estimate above considerably during service hours: the earlier 3 to 10 mA figure assumed deep sleep and no display.
 - The battery thermistor from the charger is passed to the display as the panel temperature.
 - A stuck panel restarts the sign at most three times in a row.
+- Low-battery shutdown: below 3.4 V per cell the sign reports once, shows `LOW BATTERY`, and deep-sleeps with radio and display off, checking the voltage every 30 minutes until it is back at 3.6 V. Both thresholds are remote settings. The numbers are a starting point for one Li-ion cell, not measured on this pack.
 - `sdkconfig.defaults`: single-core removed (the display task is pinned to core 1), PSRAM and a 1 ms tick added.
 
 Not verified: the merged firmware has not been compiled. `main.cpp` was type-checked against stand-in headers with the real `display.h`; `display.cpp` and the Pervasive libraries could not be checked here at all. Version 3 targets ESP-IDF 6.1 and walter-modem 1.6.0; whether `arduino-esp32 ^3.1.0` builds against that ESP-IDF version is unknown.

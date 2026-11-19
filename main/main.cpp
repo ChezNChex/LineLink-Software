@@ -47,6 +47,9 @@ static constexpr uint32_t SD_RETRY_EVERY_CYCLES = 20;
 /** Old log files are deleted on cold boot and every this many wakes. */
 static constexpr uint32_t PRUNE_EVERY_WAKES = 200;
 
+/** While shut down for a low battery the sign wakes this often to check the voltage. */
+static constexpr uint32_t LOW_BATTERY_RECHECK_S = 1800;
+
 /** Longest pause between telemetry attempts while the gateway is unreachable, in wakes. */
 static constexpr uint32_t REPORT_BACKOFF_MAX_WAKES = 16;
 
@@ -82,6 +85,8 @@ struct PersistState {
     uint8_t chgSuspendFail;    ///< The charger did not confirm the suspend bit on the last wake-up.
     uint32_t chgResets;        ///< Times the charge settings had to be written again, since power-on.
     uint8_t displayResets;     ///< Restarts in a row because the panel was stuck.
+    uint8_t battLow;           ///< Shut down for a low battery until it has recovered.
+    uint8_t battLowReported;   ///< The gateway was told (or one attempt was made).
     char events[400];          ///< Notable events not yet delivered to the gateway.
 };
 
@@ -277,6 +282,9 @@ static void armWatchdog()
 {
     s_state.failStreak++;
     uint32_t seconds = failureSleep();
+    if (s_state.battLow && seconds < LOW_BATTERY_RECHECK_S) {
+        seconds = LOW_BATTERY_RECHECK_S;
+    }
     ESP_LOGE(TAG, "Cycle failed (%s), %lu in a row, retrying in %lu s", reason,
              static_cast<unsigned long>(s_state.failStreak), static_cast<unsigned long>(seconds));
     addEvent("fail:%s", reason);
@@ -294,7 +302,8 @@ static void armWatchdog()
     }
     flushLogs(reason);
 #if CONFIG_LINELINK_DISPLAY_ENABLE
-    displayShutdown("NO CONNECTION"); /* After the log: it switches the SD card's supply off. */
+    /* After the log: it switches the SD card's supply off. */
+    displayShutdown(s_state.battLow ? "LOW BATTERY" : "NO CONNECTION");
 #endif
     s_state.lastAwakeMs = cycleElapsedMs();
     esp_timer_stop(s_watchdog);
@@ -432,7 +441,9 @@ static void displayStart(bool coldBoot)
     /* Both start with a clean refresh, which replaces whatever is on the
      * panel: after a power-on or a deep sleep the frame buffers do not match
      * the screen. */
-    if (coldBoot) {
+    if (s_state.battLow) {
+        displayMessage("LOW BATTERY");
+    } else if (coldBoot) {
         displayMessage("CONNECTING");
     } else {
         displayBlank();
@@ -565,7 +576,9 @@ static void serviceCharger()
 static void displayUpdate(const busArray& buses, bool clockValid, bool inServiceNow, bool fresh)
 {
 #if CONFIG_LINELINK_DISPLAY_ENABLE
-    if (!clockValid) {
+    if (s_state.battLow) {
+        displayShowMessage("LOW BATTERY");
+    } else if (!clockValid) {
         displayShowMessage("NO CONNECTION");
     } else if (!inServiceNow) {
         displayShowMessage("NOT IN SERVICE");
@@ -647,6 +660,63 @@ static void handleCommand(const TelemetryReply& reply)
     }
 }
 
+/**
+ * Decide from the charger's reading whether the sign is shut down for a low
+ * battery. Call after serviceCharger().
+ */
+static bool batteryCheck()
+{
+#if CONFIG_LINELINK_CHARGER_ENABLE
+    ltc4015::BatteryReading reading;
+    reading.valid = s_chg.present && s_chg.measValid;
+    reading.cellMv = s_chg.cellMv;
+    reading.chargerState = s_chg.chargerState;
+    bool low = ltc4015::batteryLow(s_state.battLow != 0, reading, s_cfg.battLowMv, s_cfg.battOkMv);
+    if (low && !s_state.battLow) {
+        ESP_LOGE(TAG, "Battery low (%ld mV per cell, limit %ld): shutting down until it is back at %ld mV",
+                 static_cast<long>(s_chg.cellMv), static_cast<long>(s_cfg.battLowMv),
+                 static_cast<long>(s_cfg.battOkMv));
+        addEvent("low-battery:%ldmV", static_cast<long>(s_chg.cellMv));
+        s_state.battLowReported = 0;
+    } else if (!low && s_state.battLow) {
+        ESP_LOGW(TAG, "Battery recovered (%ld mV per cell), resuming", static_cast<long>(s_chg.cellMv));
+        addEvent("battery-ok:%ldmV", static_cast<long>(s_chg.cellMv));
+    }
+    s_state.battLow = low ? 1 : 0;
+#endif
+    return s_state.battLow != 0;
+}
+
+/**
+ * Deep sleep until the next voltage check. The charger keeps charging; the
+ * modem's radio is off and the display shows LOW BATTERY.
+ *
+ * @param announce true the first time: the modem is up and the message has to
+ * be drawn. On the later checks nothing but the charger is touched.
+ */
+[[noreturn]] static void lowBatterySleep(bool announce)
+{
+    if (announce) {
+        if (s_modemUp && !(!modemNeedsReset() && modemRadioOff())) {
+            modemForceResetPin();
+            s_state.coldRestartPending = 1;
+        }
+        flushLogs("low-battery");
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+        displayShutdown("LOW BATTERY");
+#endif
+    } else {
+        sdLogDiscard(); /* No card write every half hour on an empty battery. */
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+        displayPinsOffAndHold(); /* The message is still on the panel. */
+#endif
+    }
+    s_state.lastAwakeMs = cycleElapsedMs();
+    esp_timer_stop(s_watchdog);
+    sdLogCycleEnded();
+    esp_deep_sleep(static_cast<uint64_t>(LOW_BATTERY_RECHECK_S) * 1000000ULL);
+}
+
 /** One wake cycle: fetch, display, report. Returns how to sleep afterwards. */
 static SleepPlan runCycle(bool coldBoot, const char* resetReason)
 {
@@ -659,7 +729,8 @@ static SleepPlan runCycle(bool coldBoot, const char* resetReason)
     modemSyncClock((coldBoot || !systemTimeValid()) ? 5 : 1);
 
     LocalTime now = localNow();
-    bool service = now.valid && inService(s_cfg, now);
+    /* Shutting down for a low battery: report, but do not spend energy on a fetch. */
+    bool service = now.valid && inService(s_cfg, now) && !s_state.battLow;
 
     FetchResult fetch;
     if (service) {
@@ -971,6 +1042,12 @@ static void signTask(void* arg)
     armWatchdog();
 
     serviceCharger();
+    bool lowBattery = batteryCheck();
+    if (lowBattery && s_state.battLowReported) {
+        lowBatterySleep(false); /* Still low: back to sleep without modem or display. */
+    }
+    /* One attempt to tell the gateway, whether or not it gets through. */
+    s_state.battLowReported = lowBattery ? 1 : 0;
 
     //Display Initialization
 #if CONFIG_LINELINK_DISPLAY_ENABLE
@@ -987,6 +1064,9 @@ static void signTask(void* arg)
     while (true) {
         SleepPlan plan = runCycle(coldBoot, reasonName);
         s_state.abnormalResets = 0;
+        if (lowBattery) {
+            lowBatterySleep(true);
+        }
         sleepNow(plan);
 
         /* Only reached in light sleep mode. */
@@ -997,6 +1077,8 @@ static void signTask(void* arg)
         s_state.wakeCount++;
         armWatchdog();
         serviceCharger();
+        lowBattery = batteryCheck();
+        s_state.battLowReported = lowBattery ? 1 : 0;
     }
 }
 

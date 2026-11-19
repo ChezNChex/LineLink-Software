@@ -87,6 +87,30 @@ struct SafetyInput {
 /** The first limit that is exceeded, in the order voltage, current, temperature. */
 Trip safetyTrip(const SafetyInput& in);
 
+/** Limits and defaults of the remote low-battery settings, millivolts per cell. */
+constexpr int32_t BATT_LOW_DEFAULT_MV = 3400;
+constexpr int32_t BATT_LOW_MIN_MV = 3000;
+constexpr int32_t BATT_LOW_MAX_MV = 3800;
+constexpr int32_t BATT_OK_DEFAULT_MV = 3600;
+constexpr int32_t BATT_OK_MAX_MV = 4100;
+/** The resume threshold is at least this far above the shutdown threshold. */
+constexpr int32_t BATT_HYSTERESIS_MIN_MV = 100;
+/** Readings below this are not a battery (none fitted, protection open). */
+constexpr int32_t BATT_PLAUSIBLE_MIN_MV = 2000;
+
+struct BatteryReading {
+    bool valid = false;          ///< A fresh measurement was taken.
+    int32_t cellMv = 0;
+    uint16_t chargerState = 0;   ///< CHARGER_STATE, for the battery-missing flag.
+};
+
+/**
+ * Whether the sign should be shut down for a low battery. Shuts down below
+ * `lowMv` and stays down until the cell is back at `okMv`. Without a usable
+ * reading the previous state is kept.
+ */
+bool batteryLow(bool wasLow, const BatteryReading& reading, int32_t lowMv, int32_t okMv);
+
 /** Short name of the most significant condition in CHARGER_STATE. */
 const char* chargerStateName(uint16_t state);
 

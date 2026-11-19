@@ -45,6 +45,10 @@ void sanitizeConfig(SignConfig& cfg)
     cfg.reportEvery = clampTo(cfg.reportEvery, 1, 100);
     cfg.logLevel = clampTo(cfg.logLevel, 1, 4);
     cfg.chargeMa = clampTo(cfg.chargeMa, ltc4015::CHARGE_MIN_MA, ltc4015::CHARGE_MAX_MA);
+    cfg.battLowMv = clampTo(cfg.battLowMv, ltc4015::BATT_LOW_MIN_MV, ltc4015::BATT_LOW_MAX_MV);
+    /* Always some hysteresis, or the sign would switch on and off at the threshold. */
+    cfg.battOkMv = clampTo(cfg.battOkMv, cfg.battLowMv + ltc4015::BATT_HYSTERESIS_MIN_MV,
+                           ltc4015::BATT_OK_MAX_MV);
 }
 
 bool applyConfigJson(SignConfig& cfg, std::string_view json)
@@ -65,6 +69,8 @@ bool applyConfigJson(SignConfig& cfg, std::string_view json)
     applyKey(json, "report_every", next.reportEvery);
     applyKey(json, "log_level", next.logLevel);
     applyKey(json, "charge_ma", next.chargeMa);
+    applyKey(json, "batt_low_mv", next.battLowMv);
+    applyKey(json, "batt_ok_mv", next.battOkMv);
 
     /* Start == end means "always in service". Do not let clamping an
      * out-of-range value create that by accident. */
@@ -88,5 +94,6 @@ bool configEquals(const SignConfig& a, const SignConfig& b)
            a.svcStartMin == b.svcStartMin && a.svcEndMin == b.svcEndMin &&
            a.sundayOff == b.sundayOff && a.offhoursCheckinS == b.offhoursCheckinS &&
            a.radioOffS == b.radioOffS && a.reportEvery == b.reportEvery &&
-           a.logLevel == b.logLevel && a.chargeMa == b.chargeMa;
+           a.logLevel == b.logLevel && a.chargeMa == b.chargeMa && a.battLowMv == b.battLowMv &&
+           a.battOkMv == b.battOkMv;
 }

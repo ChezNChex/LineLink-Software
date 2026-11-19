@@ -164,6 +164,21 @@ Trip safetyTrip(const SafetyInput& in)
     return Trip::None;
 }
 
+bool batteryLow(bool wasLow, const BatteryReading& reading, int32_t lowMv, int32_t okMv)
+{
+    constexpr uint16_t BAT_MISSING_FAULT = 1u << 1;
+    if (!reading.valid) {
+        return wasLow;
+    }
+    if ((reading.chargerState & BAT_MISSING_FAULT) || reading.cellMv < BATT_PLAUSIBLE_MIN_MV) {
+        return false; /* Running without a battery, e.g. on the bench. */
+    }
+    if (wasLow) {
+        return reading.cellMv < okMv;
+    }
+    return reading.cellMv < lowMv;
+}
+
 const char* chargerStateName(uint16_t state)
 {
     /* Faults first, then what the charger is doing. */

@@ -130,7 +130,8 @@ From the control panel (or the API below, with the admin token):
 
 - **Settings**: stop id, the three poll intervals and their ETA thresholds,
   service hours, Sunday service, off-hours check-in interval, radio-off
-  threshold, report interval, log level, battery charge current. Values are range checked on the
+  threshold, report interval, log level, battery charge current, low-battery shutdown and resume
+  voltages. Values are range checked on the
   gateway and again on the sign.
 - **Fetch SD card log**: the sign uploads the last 4 KB of today's log file
   (or of the current cycle's log if the card is not working).

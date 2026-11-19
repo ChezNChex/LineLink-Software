@@ -141,7 +141,9 @@ var FIELDS = [
   ["radio_off_s", "Radio off for sleeps from (s)", 1800, 300, 86400, "int"],
   ["report_every", "Report every N wake-ups", 1, 1, 100, "int"],
   ["log_level", "Log level", 3, 1, 4, "level"],
-  ["charge_ma", "Battery charge current (mA)", 1000, 250, 2500, "int"]
+  ["charge_ma", "Battery charge current (mA)", 1000, 250, 2500, "int"],
+  ["batt_low_mv", "Low battery: shut down below (mV)", 3400, 3000, 3800, "int"],
+  ["batt_ok_mv", "Low battery: resume from (mV, at least 100 above)", 3600, 3100, 4100, "int"]
 ];
 var LEVELS = { 1: "1 - error", 2: "2 - warning", 3: "3 - info", 4: "4 - debug" };
 

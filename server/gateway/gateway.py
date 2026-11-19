@@ -71,6 +71,8 @@ CONFIG_FIELDS = {
     "report_every": (1, 1, 100),
     "log_level": (3, 1, 4),
     "charge_ma": (1000, 250, 2500),
+    "batt_low_mv": (3400, 3000, 3800),
+    "batt_ok_mv": (3600, 3100, 4100),
 }
 
 # Battery charger (LTC4015). Millivolts, milliamps; tbat in tenths of a degree C.

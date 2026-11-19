@@ -534,6 +534,41 @@ static void testCharger()
     CHECK(std::strcmp(tripName(Trip::Manual), "manual") == 0);
     CHECK(chemistryIsLeadAcid(7) && !chemistryIsLeadAcid(0));
 
+    /* Low battery: below 3.4 V shuts down, stays down until 3.6 V. */
+    BatteryReading batt;
+    batt.valid = true;
+    batt.cellMv = 3401;
+    CHECK(!batteryLow(false, batt, 3400, 3600));
+    batt.cellMv = 3399;
+    CHECK(batteryLow(false, batt, 3400, 3600));
+    batt.cellMv = 3599;
+    CHECK(batteryLow(true, batt, 3400, 3600));
+    CHECK(!batteryLow(false, batt, 3400, 3600));
+    batt.cellMv = 3600;
+    CHECK(!batteryLow(true, batt, 3400, 3600));
+    /* No reading: the state is kept. */
+    batt.valid = false;
+    batt.cellMv = 0;
+    CHECK(batteryLow(true, batt, 3400, 3600));
+    CHECK(!batteryLow(false, batt, 3400, 3600));
+    /* No battery fitted is not a low battery. */
+    batt.valid = true;
+    batt.cellMv = 150;
+    CHECK(!batteryLow(true, batt, 3400, 3600));
+    batt.cellMv = 3200;
+    batt.chargerState = 1u << 1;
+    CHECK(!batteryLow(true, batt, 3400, 3600));
+
+    SignConfig power;
+    CHECK_EQ(power.battLowMv, BATT_LOW_DEFAULT_MV);
+    CHECK_EQ(power.battOkMv, BATT_OK_DEFAULT_MV);
+    CHECK(applyConfigJson(power, "{\"batt_low_mv\":3700,\"batt_ok_mv\":3500}"));
+    CHECK_EQ(power.battLowMv, 3700);
+    CHECK_EQ(power.battOkMv, 3800); /* kept 100 mV above the shutdown threshold */
+    CHECK(applyConfigJson(power, "{\"batt_low_mv\":1000,\"batt_ok_mv\":9000}"));
+    CHECK_EQ(power.battLowMv, BATT_LOW_MIN_MV);
+    CHECK_EQ(power.battOkMv, BATT_OK_MAX_MV);
+
     /* The remote setting is clamped to the allowed range. */
     SignConfig cfg;
     CHECK_EQ(cfg.chargeMa, 1000);

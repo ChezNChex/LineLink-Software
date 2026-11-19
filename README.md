@@ -117,6 +117,7 @@ What the main loop shows:
 | Fetch failed | The last board keeps counting down for up to 20 minutes, then `NO CONNECTION` |
 | No network, modem fault, no clock | `NO CONNECTION` |
 | Outside service hours | `NOT IN SERVICE` |
+| Battery below the shutdown voltage | `LOW BATTERY` |
 
 - **Light sleep is the default with the display.** The ESP32 wakes for a
   second or two every minute to redraw the board; the modem stays in power
@@ -157,6 +158,24 @@ current above 1.3 x the setting + 0.1 A, thermistor above 45 C or below 0 C).
   means if the chip resets while the sign sleeps.
 - Log lines are tagged `charger`; one line per wake-up shows voltages,
   currents, temperatures and the charger state.
+
+## Low battery
+
+The charger measures the battery on every wake-up, before the modem starts.
+
+- Below **3.4 V** per cell the sign sends one last report (event
+  `low-battery:<mV>`), shows `LOW BATTERY`, switches the radio and the
+  display off and goes into deep sleep.
+- It then wakes every 30 minutes for a fraction of a second to service the
+  charger and read the voltage, without modem, display or SD card.
+- At **3.6 V** it resumes normally (event `battery-ok:<mV>`).
+
+Both voltages are remote settings ("Low battery: shut down below" and
+"resume from"); the resume voltage is always kept at least 100 mV above the
+shutdown voltage. A sign without a battery, or without a fresh reading, is
+never treated as low. The voltage is read with the modem idle, so it sags
+further once the modem transmits: leave margin above the cell protection's
+cut-off.
 
 ## Tests without hardware
 
