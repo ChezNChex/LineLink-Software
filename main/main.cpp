@@ -4,6 +4,7 @@
 #include <ctime>
 #include <algorithm>
 #include "modemSetup.h"
+#include "blueCherry.h"
 
 
 busArray array;
@@ -33,6 +34,9 @@ extern "C" void app_main(void)
 
     //Running Logic
     while(true) {
+        //Firmware update check (at start, then at the configured interval)
+        blueCherryCheck();
+
         getData(array);
         for (int i = 0; i < array.size(); i++) {
             ESP_LOGI("Result", "Route: %s, ETA: %d", array.getRoute(i).c_str(), array.getETA(i));

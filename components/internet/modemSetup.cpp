@@ -1,4 +1,5 @@
 #include "modemSetup.h"
+#include "blueCherry.h"
 #include <string>
 #include <cstring>
 #include <vector>
@@ -353,6 +354,9 @@ bool modemSetup(){
 
     /* Set the HTTP event handler */
     modem.setHTTPEventHandler(myHTTPEventHandler, NULL);
+
+    /* Firmware updates over the air. Needs the modem, not the network. */
+    blueCherrySetup();
 
     if(modem.httpConfigProfile(MODEM_HTTP_PROFILE, HTTP_HOST, HTTP_PORT)) {
     ESP_LOGI(RESULT, "Successfully configured the HTTP profile");

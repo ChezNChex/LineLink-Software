@@ -1,0 +1,50 @@
+menu "LineLink"
+
+    menu "BlueCherry (over-the-air updates)"
+
+        config LINELINK_BLUECHERRY_ENABLE
+            bool "Check BlueCherry for firmware updates"
+            default y
+            help
+                The sign contacts the BlueCherry cloud at start-up and then at
+                the interval below. A firmware update scheduled on
+                https://blueapp.bluecherry.io is downloaded, installed and
+                started; if the new firmware does not get as far as a
+                successful check-in it is rolled back.
+
+        config LINELINK_BLUECHERRY_DEVICE_TYPE
+            string "BlueCherry device type id"
+            default ""
+            depends on LINELINK_BLUECHERRY_ENABLE
+            help
+                The 8 character Type ID from your BlueCherry account. Needed
+                once, when a board requests its certificate from BlueCherry
+                on first contact.
+
+        config LINELINK_BLUECHERRY_TLS_PROFILE
+            int "Modem TLS profile for BlueCherry"
+            range 1 6
+            default 1
+            depends on LINELINK_BLUECHERRY_ENABLE
+
+        config LINELINK_BLUECHERRY_SYNC_MINUTES
+            int "Check for updates every (minutes)"
+            range 5 10080
+            default 60
+            depends on LINELINK_BLUECHERRY_ENABLE
+            help
+                Each check is a short exchange over LTE. The sign also checks
+                once after every start.
+
+        config LINELINK_BLUECHERRY_SYNC_TIMEOUT_MINUTES
+            int "Longest time one check may take (minutes)"
+            range 1 120
+            default 30
+            depends on LINELINK_BLUECHERRY_ENABLE
+            help
+                A check that carries a firmware download takes many minutes
+                over LTE-M. The bus times are not refreshed while it runs.
+
+    endmenu
+
+endmenu
