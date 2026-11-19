@@ -30,9 +30,9 @@ CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 # Allows raising the log level to debug remotely (log_level 4).
 CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 
-# --- Walter modem library: only HTTP is used ---
+# --- Walter modem library: only HTTP and GNSS are used ---
 CONFIG_BLUECHERRY_ENABLE=n
-CONFIG_WALTER_MODEM_ENABLE_GNSS=n
+CONFIG_WALTER_MODEM_ENABLE_GNSS=y
 CONFIG_WALTER_MODEM_ENABLE_COAP=n
 CONFIG_WALTER_MODEM_ENABLE_MQTT=n
 CONFIG_WALTER_MODEM_ENABLE_SOCKETS=n

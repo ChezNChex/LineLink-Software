@@ -55,3 +55,17 @@ uint32_t failureSleepSeconds(const SignConfig& cfg, const LocalTime& now,
  */
 SleepPlan planSleep(const SignConfig& cfg, const LocalTime& now, bool fetchOk, int nextEta,
                     uint32_t consecutiveFailures);
+
+/** A fix that is due waits this long for a long (radio off) sleep before it is taken anyway. */
+constexpr int64_t GPS_GRACE_S = 6 * 3600;
+
+/**
+ * Whether to take a GPS fix at the end of this wake-up.
+ *
+ * A fix needs the modem detached from the network, so it is cheapest right
+ * before a sleep for which the radio is switched off anyway.
+ *
+ * @param everyH Interval in hours, 0 = GPS off.
+ * @param longSleepAhead The coming sleep switches the radio off.
+ */
+bool gpsFixDue(int64_t nowEpoch, int64_t lastAttemptEpoch, int32_t everyH, bool longSleepAhead);

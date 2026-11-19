@@ -141,3 +141,15 @@ SleepPlan planSleep(const SignConfig& cfg, const LocalTime& now, bool fetchOk, i
     }
     return makePlan(cfg, static_cast<uint32_t>(cfg.pollNearS), "near");
 }
+
+bool gpsFixDue(int64_t nowEpoch, int64_t lastAttemptEpoch, int32_t everyH, bool longSleepAhead)
+{
+    if (everyH <= 0) {
+        return false;
+    }
+    int64_t overdue = nowEpoch - lastAttemptEpoch - static_cast<int64_t>(everyH) * 3600;
+    if (overdue < 0) {
+        return false;
+    }
+    return longSleepAhead || overdue >= GPS_GRACE_S;
+}

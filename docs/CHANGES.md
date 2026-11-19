@@ -6,9 +6,9 @@ Date: 2026-11-18. Compared against commit `e7f08c1` ("Version 2"). On branch `v3
 
 | Part | Status |
 | --- | --- |
-| Departure parser, sleep schedule, settings, JSON helpers | **Tested** on a PC: 321 checks (including the charger arithmetic and safety limits) (`tests/host`), plus a reviewer's fuzzing (about 1 million parses, no memory errors) and a comparison against all 1,143 live stop pages. |
-| Gateway | **Tested**: 31 unit tests; reviewers also ran it locally with the simulator, the control page in a browser, and connection floods. |
-| Dashboard queries | **Tested**: all 35 queries run against simulated and deliberately awkward data. |
+| Departure parser, sleep schedule, settings, JSON helpers | **Tested** on a PC: 335 checks (including the charger arithmetic and safety limits) (`tests/host`), plus a reviewer's fuzzing (about 1 million parses, no memory errors) and a comparison against all 1,143 live stop pages. |
+| Gateway | **Tested**: 32 unit tests; reviewers also ran it locally with the simulator, the control page in a browser, and connection floods. |
+| Dashboard queries | **Tested**: all 40 queries run against simulated and deliberately awkward data. |
 | Dashboard in Grafana, Docker Compose stack | **Not run.** No Docker on this machine. The panels have never been rendered. |
 | Firmware (modem, sleep, SD card, charger, telemetry, main loop) | **Not compiled, not run.** No ESP-IDF toolchain here and too little disk to install one. It was type-checked against hand-written stand-ins for the ESP-IDF and modem headers and read against the real `walter-modem` 1.6.0 source. That is not a build. |
 | Power consumption | **Not measured.** Every figure below is an estimate. |
@@ -114,9 +114,15 @@ Differences from the sketch, and limits:
 - Not run on hardware. The register addresses and scale factors are taken from the sketch unchanged. Wait time for the measurement system on battery (up to 0.5 s) is a guess.
 - The battery current is sampled while the sign is awake, so it shows awake current, not the average. The LTC4015's coulomb counter could measure the true average; it is not used yet.
 
+## GPS position
+
+Optional and **off by default**: the remote setting "GPS fix every (hours)" (0 = off) or the "Locate now" command switch it on. A fix is taken with the modem's GNSS receiver at the end of a wake-up, logged to the SD card and reported on the next wake-up; the dashboard has a "Location" section with a map, the last position, and a table of fixes. Details in the README.
+
+Not run on hardware. The sequence (clock check, assistance update, detach, single fix) follows the modem library's `positioning` example for walter-modem 1.6.0. Unverified: how long a fix takes at the sign's location, and that the modem re-attaches cleanly on the wake-up after a fix. The map panel has never been rendered in Grafana.
+
 ## Grafana and remote management
 
-`server/` holds a small gateway (Python standard library, SQLite), a provisioned Grafana dashboard (35 panels in 6 sections) and a Docker Compose file. Each sign has its own token derived from a master secret on the server. The sign posts one JSON report per wake-up; the answer can carry new settings or a command (`reboot`, `logs`, `chg_stop`, `chg_resume`), so management costs no extra radio time. Settings and commands are entered in a control page served by the gateway and embedded in the dashboard. See `server/README.md`. The gateway is off in the firmware by default.
+`server/` holds a small gateway (Python standard library, SQLite), a provisioned Grafana dashboard (40 panels in 7 sections) and a Docker Compose file. Each sign has its own token derived from a master secret on the server. The sign posts one JSON report per wake-up; the answer can carry new settings or a command (`reboot`, `logs`, `chg_stop`, `chg_resume`, `locate`), so management costs no extra radio time. Settings and commands are entered in a control page served by the gateway and embedded in the dashboard. See `server/README.md`. The gateway is off in the firmware by default.
 
 Not done: Grafana alert rules; HTTPS (needs a TLS profile in the modem and a reverse proxy in front of the gateway).
 

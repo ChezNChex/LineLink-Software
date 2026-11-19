@@ -578,6 +578,28 @@ static void testCharger()
     CHECK_EQ(cfg.chargeMa, CHARGE_MIN_MA);
 }
 
+static void testGps()
+{
+    const int64_t H = 3600;
+    const int64_t now = 1800000000;
+    CHECK(!gpsFixDue(now, 0, 0, true));                  /* off */
+    CHECK(!gpsFixDue(now, now - 23 * H, 24, true));      /* not due yet */
+    CHECK(gpsFixDue(now, now - 24 * H, 24, true));       /* due, long sleep ahead */
+    CHECK(!gpsFixDue(now, now - 24 * H, 24, false));     /* due, waits for a long sleep */
+    CHECK(!gpsFixDue(now, now - 29 * H, 24, false));
+    CHECK(gpsFixDue(now, now - 30 * H, 24, false));      /* waited long enough */
+    CHECK(gpsFixDue(now, now - 1 * H, 1, true));
+
+    SignConfig cfg;
+    CHECK_EQ(cfg.gpsEveryH, 0); /* GPS is off unless switched on remotely */
+    CHECK(applyConfigJson(cfg, "{\"gps_every_h\":24}"));
+    CHECK_EQ(cfg.gpsEveryH, 24);
+    CHECK(applyConfigJson(cfg, "{\"gps_every_h\":9999}"));
+    CHECK_EQ(cfg.gpsEveryH, 168);
+    CHECK(applyConfigJson(cfg, "{\"gps_every_h\":-3}"));
+    CHECK_EQ(cfg.gpsEveryH, 0);
+}
+
 int main(int argc, char** argv)
 {
     std::string fixtures = argc > 1 ? argv[1] : "fixtures";
@@ -590,6 +612,7 @@ int main(int argc, char** argv)
     testConfig();
     testJson();
     testCharger();
+    testGps();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

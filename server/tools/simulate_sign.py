@@ -57,6 +57,10 @@ def main():
             "tbat": random.randint(150, 300),
             "heap": 250000, "cfg_v": cfg_v, "ack": ack, "ev": events, "end": 1,
         }
+        if wake % 20 == 1:
+            body.update({"lat": 37689400 + random.randint(-80, 80), "lon": -97336100 + random.randint(-80, 80),
+                         "gps_acc": random.randint(5, 40), "gps_ts": int(time.time()) - 200,
+                         "gps_ttf": random.randint(20, 90), "gps_sats": random.randint(5, 12)})
         answer = post(args.url + "/api/v1/telemetry", body)
         events = ""
         print("report %d -> %s" % (wake, json.dumps(answer)))

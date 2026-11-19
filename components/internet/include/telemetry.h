@@ -58,6 +58,13 @@ struct TelemetryReport {
     int chgAlarm = 0;            ///< Latched safety alarm (ltc4015::Trip), 0 = none.
     int chgHold = 0;             ///< 1 = held suspended, settings not applied.
     uint32_t chgResets = 0;      ///< Times the settings had to be written again.
+    bool gpsValid = false;       ///< A GPS fix that has not been reported yet.
+    int gpsLatE6 = 0;            ///< Millionths of a degree.
+    int gpsLonE6 = 0;
+    uint32_t gpsAccuracyM = 0;
+    uint32_t gpsFixTime = 0;     ///< Unix time of the fix.
+    uint32_t gpsTtfS = 0;
+    int gpsSats = 0;
     uint32_t lastCommandId = 0;  ///< Acknowledges the last executed command.
     const char* events = "";     ///< Notable events since the last delivered report.
 };

@@ -95,6 +95,7 @@
     <div class="row">
       <button id="cmdLogs" type="button">Fetch SD card log</button>
       <button id="cmdReboot" type="button">Reboot sign</button>
+      <button id="cmdLocate" type="button">Locate now (GPS)</button>
       <button id="cmdChgStop" type="button">Stop charging</button>
       <button id="cmdChgResume" type="button">Resume charging / clear alarm</button>
     </div>
@@ -143,7 +144,8 @@ var FIELDS = [
   ["log_level", "Log level", 3, 1, 4, "level"],
   ["charge_ma", "Battery charge current (mA)", 1000, 250, 2500, "int"],
   ["batt_low_mv", "Low battery: shut down below (mV)", 3400, 3000, 3800, "int"],
-  ["batt_ok_mv", "Low battery: resume from (mV, at least 100 above)", 3600, 3100, 4100, "int"]
+  ["batt_ok_mv", "Low battery: resume from (mV, at least 100 above)", 3600, 3100, 4100, "int"],
+  ["gps_every_h", "GPS fix every (hours, 0 = off)", 0, 0, 168, "int"]
 ];
 var LEVELS = { 1: "1 - error", 2: "2 - warning", 3: "3 - info", 4: "4 - debug" };
 
@@ -336,7 +338,7 @@ function showDevice(d) {
 function currentDevice() { return $("device").value; }
 
 function setEnabled(on) {
-  ["cmdLogs", "cmdReboot", "cmdChgStop", "cmdChgResume", "defaults"].forEach(function (id) { $(id).disabled = !on; });
+  ["cmdLogs", "cmdReboot", "cmdLocate", "cmdChgStop", "cmdChgResume", "defaults"].forEach(function (id) { $(id).disabled = !on; });
   $("configForm").querySelector("button[type=submit]").disabled = !on;
 }
 
@@ -412,6 +414,7 @@ $("cmdLogs").addEventListener("click", function () { sendCommand("logs"); });
 $("cmdReboot").addEventListener("click", function () {
   sendCommand("reboot", "Reboot " + currentDevice() + "?");
 });
+$("cmdLocate").addEventListener("click", function () { sendCommand("locate"); });
 $("cmdChgStop").addEventListener("click", function () {
   sendCommand("chg_stop", "Stop charging the battery of " + currentDevice() + "? It stays stopped until you resume it or the sign loses power.");
 });

@@ -49,6 +49,7 @@ void sanitizeConfig(SignConfig& cfg)
     /* Always some hysteresis, or the sign would switch on and off at the threshold. */
     cfg.battOkMv = clampTo(cfg.battOkMv, cfg.battLowMv + ltc4015::BATT_HYSTERESIS_MIN_MV,
                            ltc4015::BATT_OK_MAX_MV);
+    cfg.gpsEveryH = clampTo(cfg.gpsEveryH, 0, 168);
 }
 
 bool applyConfigJson(SignConfig& cfg, std::string_view json)
@@ -71,6 +72,7 @@ bool applyConfigJson(SignConfig& cfg, std::string_view json)
     applyKey(json, "charge_ma", next.chargeMa);
     applyKey(json, "batt_low_mv", next.battLowMv);
     applyKey(json, "batt_ok_mv", next.battOkMv);
+    applyKey(json, "gps_every_h", next.gpsEveryH);
 
     /* Start == end means "always in service". Do not let clamping an
      * out-of-range value create that by accident. */
@@ -95,5 +97,5 @@ bool configEquals(const SignConfig& a, const SignConfig& b)
            a.sundayOff == b.sundayOff && a.offhoursCheckinS == b.offhoursCheckinS &&
            a.radioOffS == b.radioOffS && a.reportEvery == b.reportEvery &&
            a.logLevel == b.logLevel && a.chargeMa == b.chargeMa && a.battLowMv == b.battLowMv &&
-           a.battOkMv == b.battOkMv;
+           a.battOkMv == b.battOkMv && a.gpsEveryH == b.gpsEveryH;
 }

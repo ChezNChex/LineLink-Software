@@ -201,6 +201,14 @@ class StoreTest(unittest.TestCase):
             self.store.telemetry("sign-01", report(chg=1, vbat=4000), now=1000)
             self.assertEqual(self.store.devices()[0]["last"]["vbat"], 4000)
 
+    def test_gps_fix_is_stored_and_off_by_default(self):
+        self.store.telemetry("sign-01", report(lat=37689400, lon=-97336100, gps_acc=12,
+                                               gps_ts=900, gps_ttf=41, gps_sats=9), now=1000)
+        last = self.store.devices()[0]["last"]
+        self.assertEqual((last["lat"], last["lon"], last["gps_acc"]), (37689400, -97336100, 12))
+        self.assertEqual(gateway.default_config()["gps_every_h"], 0)
+        self.assertEqual(self.store.add_command("sign-01", "locate", now=2000)["cmd"], "locate")
+
     def test_rate_limiter(self):
         limiter = gateway.RateLimiter(burst=3, refill_s=10)
         self.assertEqual([limiter.allow("a", now=0) for _ in range(4)], [True, True, True, False])

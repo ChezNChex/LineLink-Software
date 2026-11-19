@@ -1940,12 +1940,338 @@
     },
     {
       "type": "row",
-      "title": "Events and logs",
+      "title": "Location",
       "collapsed": false,
       "id": 34,
       "gridPos": {
         "x": 0,
         "y": 51,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "geomap",
+      "title": "GPS fixes",
+      "id": 35,
+      "gridPos": {
+        "x": 0,
+        "y": 52,
+        "w": 14,
+        "h": 10
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      },
+      "description": "Every GPS fix in the selected time range. GPS is off until 'GPS fix every (hours)' is set in the control panel or 'Locate now' is pressed. The map tiles are loaded by your browser from the internet.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT COALESCE(gps_ts, ts) AS time, lat / 1000000.0 AS latitude, lon / 1000000.0 AS longitude, gps_acc AS \"Accuracy (m)\", gps_sats AS \"Satellites\" FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "rawQueryText": "SELECT COALESCE(gps_ts, ts) AS time, lat / 1000000.0 AS latitude, lon / 1000000.0 AS longitude, gps_acc AS \"Accuracy (m)\", gps_sats AS \"Satellites\" FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "view": {
+          "id": "fit",
+          "lat": 0,
+          "lon": 0,
+          "zoom": 15,
+          "allLayers": true,
+          "maxZoom": 17
+        },
+        "basemap": {
+          "type": "default",
+          "name": "Basemap"
+        },
+        "controls": {
+          "showZoom": true,
+          "showAttribution": true,
+          "showScale": true
+        },
+        "tooltip": {
+          "mode": "details"
+        },
+        "layers": [
+          {
+            "type": "markers",
+            "name": "Fixes",
+            "tooltip": true,
+            "location": {
+              "mode": "coords",
+              "latitude": "latitude",
+              "longitude": "longitude"
+            },
+            "config": {
+              "showLegend": false,
+              "style": {
+                "size": {
+                  "fixed": 7
+                },
+                "color": {
+                  "fixed": "red"
+                },
+                "opacity": 0.6,
+                "symbol": {
+                  "mode": "fixed",
+                  "fixed": "img/icons/marker/circle.svg"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Last position",
+      "description": "Latitude, longitude of the most recent fix, whatever the time range.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT printf('%.5f, %.5f', lat / 1000000.0, lon / 1000000.0) AS position FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT printf('%.5f, %.5f', lat / 1000000.0, lon / 1000000.0) AS position FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 36,
+      "gridPos": {
+        "x": 14,
+        "y": 52,
+        "w": 10,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Last fix",
+      "description": "When the most recent position was measured.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT COALESCE(gps_ts, ts) * 1000 AS t FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT COALESCE(gps_ts, ts) * 1000 AS t FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dateTimeFromNow",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 37,
+      "gridPos": {
+        "x": 14,
+        "y": 55,
+        "w": 5,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Accuracy",
+      "description": "Estimated horizontal accuracy of the most recent fix.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT gps_acc AS m FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT gps_acc AS m FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthm",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 50
+              },
+              {
+                "color": "red",
+                "value": 200
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 38,
+      "gridPos": {
+        "x": 19,
+        "y": 55,
+        "w": 5,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Fixes",
+      "description": "A fix is taken at the end of one wake-up and reported on the next. Failed attempts appear as 'gps-fail' in Events.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT COALESCE(gps_ts, ts) AS time, ROUND(lat / 1000000.0, 5) AS \"Latitude\", ROUND(lon / 1000000.0, 5) AS \"Longitude\", gps_acc AS \"Accuracy (m)\", gps_sats AS \"Satellites\", gps_ttf AS \"Time to fix (s)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts DESC LIMIT 50",
+          "rawQueryText": "SELECT COALESCE(gps_ts, ts) AS time, ROUND(lat / 1000000.0, 5) AS \"Latitude\", ROUND(lon / 1000000.0, 5) AS \"Longitude\", gps_acc AS \"Accuracy (m)\", gps_sats AS \"Satellites\", gps_ttf AS \"Time to fix (s)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND lat IS NOT NULL AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts DESC LIMIT 50",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 39,
+      "gridPos": {
+        "x": 14,
+        "y": 58,
+        "w": 10,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Events and logs",
+      "collapsed": false,
+      "id": 40,
+      "gridPos": {
+        "x": 0,
+        "y": 62,
         "w": 24,
         "h": 1
       }
@@ -1985,10 +2311,10 @@
           "show": false
         }
       },
-      "id": 35,
+      "id": 41,
       "gridPos": {
         "x": 0,
-        "y": 52,
+        "y": 63,
         "w": 8,
         "h": 9
       },
@@ -2032,10 +2358,10 @@
           "show": false
         }
       },
-      "id": 36,
+      "id": 42,
       "gridPos": {
         "x": 8,
-        "y": 52,
+        "y": 63,
         "w": 16,
         "h": 9
       },
@@ -2111,10 +2437,10 @@
           "show": false
         }
       },
-      "id": 37,
+      "id": 43,
       "gridPos": {
         "x": 0,
-        "y": 61,
+        "y": 72,
         "w": 24,
         "h": 10
       },
@@ -2127,10 +2453,10 @@
       "type": "row",
       "title": "Fleet and remote management",
       "collapsed": false,
-      "id": 38,
+      "id": 44,
       "gridPos": {
         "x": 0,
-        "y": 71,
+        "y": 82,
         "w": 24,
         "h": 1
       }
@@ -2170,10 +2496,10 @@
           "show": false
         }
       },
-      "id": 39,
+      "id": 45,
       "gridPos": {
         "x": 0,
-        "y": 72,
+        "y": 83,
         "w": 12,
         "h": 6
       },
@@ -2219,10 +2545,10 @@
           "show": false
         }
       },
-      "id": 40,
+      "id": 46,
       "gridPos": {
         "x": 12,
-        "y": 72,
+        "y": 83,
         "w": 12,
         "h": 6
       },
@@ -2234,10 +2560,10 @@
     {
       "type": "text",
       "title": "Control panel",
-      "id": 41,
+      "id": 47,
       "gridPos": {
         "x": 0,
-        "y": 78,
+        "y": 89,
         "w": 24,
         "h": 24
       },

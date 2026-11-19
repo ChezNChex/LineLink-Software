@@ -11,7 +11,7 @@
  * The struct is stored as a blob in NVS, so only append fields and bump
  * SIGN_CONFIG_LAYOUT when the layout changes.
  */
-constexpr uint32_t SIGN_CONFIG_LAYOUT = 3;
+constexpr uint32_t SIGN_CONFIG_LAYOUT = 4;
 
 struct SignConfig {
     uint32_t layout = SIGN_CONFIG_LAYOUT;
@@ -47,6 +47,8 @@ struct SignConfig {
     int32_t battLowMv = 3400;
     /** The sign resumes when the cell is back at this voltage (mV). */
     int32_t battOkMv = 3600;
+    /** Take a GPS fix every this many hours; 0 = GPS off. */
+    int32_t gpsEveryH = 0;
 };
 
 /** Clamp every field to a range that cannot brick or drain the sign. */
@@ -59,7 +61,7 @@ void sanitizeConfig(SignConfig& cfg);
  * Keys: stop_id, poll_near_s, poll_mid_s, poll_far_s, eta_near_min,
  * eta_far_min, svc_start_min, svc_end_min, sunday_off, offhours_checkin_s,
  * radio_off_s, report_every, log_level, charge_ma,
- * batt_low_mv, batt_ok_mv.
+ * batt_low_mv, batt_ok_mv, gps_every_h.
  *
  * @return true when at least one field changed.
  */

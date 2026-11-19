@@ -304,6 +304,157 @@ bool modemNeedsReset()
     return s_needsReset;
 }
 
+#if CONFIG_LINELINK_GPS_ENABLE
+
+/** A fix worse than this is retried while there is time left. */
+static constexpr double GNSS_GOOD_ACCURACY_M = 100.0;
+/** A fix worse than this is not reported at all. */
+static constexpr double GNSS_USABLE_ACCURACY_M = 1000.0;
+static constexpr uint32_t GNSS_ASSIST_WAIT_MS = 30000;
+
+static volatile bool s_gnssFixReady = false;
+static volatile bool s_gnssAssistReady = false;
+static WMGNSSFixEvent s_gnssFix = {};
+
+/** Runs on the modem library's task. */
+static void gnssEventHandler(WMGNSSEventType event, const WMGNSSEventData* data, void* args)
+{
+    (void) args;
+    if (event == WALTER_MODEM_GNSS_EVENT_FIX) {
+        memcpy(&s_gnssFix, &data->gnssfix, sizeof(s_gnssFix));
+        s_gnssFixReady = true;
+    } else if (event == WALTER_MODEM_GNSS_EVENT_ASSISTANCE) {
+        s_gnssAssistReady = true;
+    }
+}
+
+static bool waitFlag(volatile bool& flag, int64_t deadlineUs)
+{
+    while (!flag) {
+        if (esp_timer_get_time() >= deadlineUs) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    return true;
+}
+
+/** Download almanac and ephemeris when the modem says they are missing or old. */
+static void gnssRefreshAssistance()
+{
+    s_rsp = {};
+    if (!modem.gnssGetAssistanceStatus(&s_rsp) ||
+        s_rsp.type != WALTER_MODEM_RSP_DATA_TYPE_GNSS_ASSISTANCE_DATA) {
+        ESP_LOGW(TAG, "GPS: could not read the assistance status");
+        return;
+    }
+    static const WMGNSSAssistanceType TYPES[] = {
+        WALTER_MODEM_GNSS_ASSISTANCE_TYPE_ALMANAC,
+        WALTER_MODEM_GNSS_ASSISTANCE_TYPE_REALTIME_EPHEMERIS,
+    };
+    bool need[2];
+    for (int i = 0; i < 2; ++i) {
+        const WMGNSSAssistance& a = s_rsp.data.gnssAssistance[TYPES[i]];
+        need[i] = !a.available || a.timeToUpdate <= 0;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!need[i]) {
+            continue;
+        }
+        s_gnssAssistReady = false;
+        if (!modem.gnssUpdateAssistance(TYPES[i]) ||
+            !waitFlag(s_gnssAssistReady,
+                      esp_timer_get_time() + static_cast<int64_t>(GNSS_ASSIST_WAIT_MS) * 1000)) {
+            ESP_LOGW(TAG, "GPS: assistance update %d failed, trying without", i);
+        }
+    }
+}
+
+bool modemGnssFix(uint32_t timeoutS, GnssFix& fix)
+{
+    fix = GnssFix {};
+
+    if (!modem.gnssConfig()) {
+        fix.error = "config";
+        return false;
+    }
+    s_rsp = {};
+    modem.gnssGetUTCTime(&s_rsp);
+    if (s_rsp.data.clock.epochTime <= 4) {
+        fix.error = "no-time";
+        return false;
+    }
+
+    gnssRefreshAssistance();
+
+    /* LTE and GNSS share the radio: detach first. */
+    modemCloseConnections();
+    if (!modemRadioOff()) {
+        fix.error = "radio";
+        return false;
+    }
+    fix.radioOff = true;
+
+    int64_t deadlineUs = esp_timer_get_time() + static_cast<int64_t>(timeoutS) * 1000000LL;
+    bool have = false;
+    WMGNSSFixEvent best = {};
+    uint32_t totalMs = 0;
+    fix.error = "timeout";
+    while (esp_timer_get_time() < deadlineUs) {
+        s_gnssFixReady = false;
+        if (!modem.gnssPerformAction(WALTER_MODEM_GNSS_ACTION_GET_SINGLE_FIX)) {
+            fix.error = "start";
+            break;
+        }
+        if (!waitFlag(s_gnssFixReady, deadlineUs)) {
+            modem.gnssPerformAction(WALTER_MODEM_GNSS_ACTION_CANCEL);
+            break;
+        }
+        if (s_gnssFix.status != WALTER_MODEM_GNSS_FIX_STATUS_READY) {
+            fix.error = "status";
+            break;
+        }
+        totalMs += s_gnssFix.timeToFix;
+        if (!have || s_gnssFix.estimatedConfidence < best.estimatedConfidence) {
+            best = s_gnssFix;
+            have = true;
+        }
+        if (best.estimatedConfidence <= GNSS_GOOD_ACCURACY_M) {
+            break;
+        }
+        fix.error = "inaccurate";
+    }
+
+    if (!have || best.estimatedConfidence > GNSS_USABLE_ACCURACY_M ||
+        best.latitude < -90.0 || best.latitude > 90.0 || best.longitude < -180.0 ||
+        best.longitude > 180.0) {
+        ESP_LOGW(TAG, "GPS: no usable fix (%s)", fix.error);
+        return false;
+    }
+
+    fix.valid = true;
+    fix.error = "";
+    fix.latE6 = static_cast<int32_t>(best.latitude * 1e6 + (best.latitude < 0 ? -0.5 : 0.5));
+    fix.lonE6 = static_cast<int32_t>(best.longitude * 1e6 + (best.longitude < 0 ? -0.5 : 0.5));
+    fix.accuracyM = static_cast<uint32_t>(best.estimatedConfidence + 0.5);
+    fix.ttfS = totalMs / 1000;
+    fix.sats = best.satCount;
+    fix.timestamp = best.timestamp;
+    return true;
+}
+
+#else /* !CONFIG_LINELINK_GPS_ENABLE */
+
+bool modemGnssFix(uint32_t timeoutS, GnssFix& fix)
+{
+    (void) timeoutS;
+    fix = GnssFix {};
+    fix.error = "not-built";
+    return false;
+}
+
+#endif
+
 bool modemSetup(bool coldBoot)
 {
     if (s_rxLock == nullptr) {
@@ -325,6 +476,9 @@ bool modemSetup(bool coldBoot)
 
     modem.setNetworkEventHandler(networkEventHandler, NULL);
     modem.setHTTPEventHandler(httpEventHandler, NULL);
+#if CONFIG_LINELINK_GPS_ENABLE
+    modem.setGNSSEventHandler(gnssEventHandler, NULL);
+#endif
 
     /* The modem gives up before the firmware stops waiting, so a response can
      * never arrive after its request was abandoned. */

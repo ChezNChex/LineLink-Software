@@ -87,6 +87,15 @@ struct PersistState {
     uint8_t displayResets;     ///< Restarts in a row because the panel was stuck.
     uint8_t battLow;           ///< Shut down for a low battery until it has recovered.
     uint8_t battLowReported;   ///< The gateway was told (or one attempt was made).
+    uint8_t gpsForce;          ///< The "locate" command asked for a fix at the end of this wake-up.
+    uint8_t gpsPending;        ///< The fix below has not reached the gateway yet.
+    uint8_t gpsSats;
+    uint32_t gpsLastAttempt;   ///< Unix time of the last attempt, 0 = none since power-on.
+    int32_t gpsLatE6;
+    int32_t gpsLonE6;
+    uint32_t gpsAccuracyM;
+    uint32_t gpsFixTime;
+    uint32_t gpsTtfS;
     char events[400];          ///< Notable events not yet delivered to the gateway.
 };
 
@@ -97,6 +106,8 @@ static SignConfig s_cfg;
 static esp_timer_handle_t s_watchdog = nullptr;
 static int64_t s_cycleStartUs = 0;
 static bool s_modemUp = false;
+/** A GPS attempt has already detached the modem in this wake-up. */
+static bool s_radioOffByGps = false;
 [[maybe_unused]] static ChargerStatus s_chg;
 
 /** Buffer for the "logs" command, too large for the stack. */
@@ -647,6 +658,9 @@ static void handleCommand(const TelemetryReply& reply)
         } else {
             telemetryUploadLog(text, n, reply.commandId, leftMs);
         }
+    } else if (strcmp(reply.command, "locate") == 0) {
+        ESP_LOGI(TAG, "GPS fix requested by the gateway");
+        s_state.gpsForce = 1; /* Taken at the end of this wake-up, reported on the next. */
     } else if (strcmp(reply.command, "chg_resume") == 0) {
         ESP_LOGW(TAG, "Charger alarm cleared on request of the gateway");
         s_state.chgAlarm = 0;
@@ -769,6 +783,7 @@ static SleepPlan runCycle(bool coldBoot, const char* resetReason)
     SleepPlan plan = planSleep(s_cfg, now, fetch.ok, nextEta, s_state.failStreak);
 
     bool reportDue = coldBoot || s_state.events[0] != '\0' || s_state.missedReports > 0 ||
+                     s_state.gpsPending ||
                      (s_state.wakeCount % static_cast<uint32_t>(s_cfg.reportEvery)) == 0;
     /* While the gateway is unreachable, try less and less often. */
     if (s_state.missedReports > 0 && s_state.wakeCount < s_state.nextReportWake) {
@@ -841,12 +856,24 @@ static SleepPlan runCycle(bool coldBoot, const char* resetReason)
         report.chgHold = s_state.chgHold;
         report.chgResets = s_state.chgResets;
 #endif
+        if (s_state.gpsPending) {
+            report.gpsValid = true;
+            report.gpsLatE6 = s_state.gpsLatE6;
+            report.gpsLonE6 = s_state.gpsLonE6;
+            report.gpsAccuracyM = s_state.gpsAccuracyM;
+            report.gpsFixTime = s_state.gpsFixTime;
+            report.gpsTtfS = s_state.gpsTtfS;
+            report.gpsSats = s_state.gpsSats;
+        }
         report.events = s_state.events;
 
         TelemetryReply reply;
         if (telemetrySend(report, s_cfg, reply)) {
             s_state.events[0] = '\0';
             s_state.missedReports = 0;
+            if (report.gpsValid) {
+                s_state.gpsPending = 0;
+            }
 
             if (reply.configChanged) {
                 if (!configSave(s_cfg)) {
@@ -871,6 +898,68 @@ static SleepPlan runCycle(bool coldBoot, const char* resetReason)
     }
 
     return plan;
+}
+
+/**
+ * Take a GPS fix when one is due. Runs last in a wake-up because it detaches
+ * the modem from the network; the position is reported on the next wake-up.
+ */
+static void gpsMaybeFix(const SleepPlan& plan)
+{
+#if CONFIG_LINELINK_GPS_ENABLE
+    if (!s_state.gpsForce && s_cfg.gpsEveryH == 0) {
+        return;
+    }
+    if (!systemTimeValid() || s_state.failStreak > 0 || modemNeedsReset()) {
+        return; /* Not on a cycle that is already in trouble. */
+    }
+    uint32_t now = static_cast<uint32_t>(time(nullptr));
+    if (s_state.gpsLastAttempt == 0 || s_state.gpsLastAttempt > now) {
+        /* First run since power-on: due, but waiting for the next long sleep. */
+        s_state.gpsLastAttempt = now - static_cast<uint32_t>(s_cfg.gpsEveryH) * 3600u;
+    }
+    if (!s_state.gpsForce &&
+        !gpsFixDue(now, s_state.gpsLastAttempt, s_cfg.gpsEveryH, plan.radioOff)) {
+        return;
+    }
+    /* Assistance download, the fix itself and an orderly sleep must fit
+     * before the cycle watchdog. */
+    if (cycleElapsedMs() / 1000 + CONFIG_LINELINK_GPS_TIMEOUT_S + 120 > CONFIG_LINELINK_CYCLE_TIMEOUT_S) {
+        ESP_LOGW(TAG, "GPS: not enough time left in this cycle, trying on the next");
+        return;
+    }
+
+    ESP_LOGI(TAG, "GPS: taking a fix (up to %d s)", CONFIG_LINELINK_GPS_TIMEOUT_S);
+    s_state.gpsForce = 0;
+    s_state.gpsLastAttempt = now;
+
+    GnssFix fix;
+    bool ok = modemGnssFix(CONFIG_LINELINK_GPS_TIMEOUT_S, fix);
+    s_radioOffByGps = fix.radioOff;
+    if (ok) {
+        s_state.gpsLatE6 = fix.latE6;
+        s_state.gpsLonE6 = fix.lonE6;
+        s_state.gpsAccuracyM = fix.accuracyM;
+        s_state.gpsFixTime = static_cast<uint32_t>(fix.timestamp);
+        s_state.gpsTtfS = fix.ttfS;
+        s_state.gpsSats = fix.sats;
+        s_state.gpsPending = 1;
+        ESP_LOGI(TAG, "GPS: %ld.%06ld, %ld.%06ld, accuracy %lu m, %u satellites, %lu s",
+                 static_cast<long>(fix.latE6 / 1000000), labs(fix.latE6 % 1000000),
+                 static_cast<long>(fix.lonE6 / 1000000), labs(fix.lonE6 % 1000000),
+                 static_cast<unsigned long>(fix.accuracyM), static_cast<unsigned>(fix.sats),
+                 static_cast<unsigned long>(fix.ttfS));
+    } else {
+        addEvent("gps-fail:%s", fix.error);
+        /* Try again in six hours instead of a whole interval. */
+        uint32_t interval = static_cast<uint32_t>(s_cfg.gpsEveryH) * 3600u;
+        if (interval > 6 * 3600u) {
+            s_state.gpsLastAttempt = now - (interval - 6 * 3600u);
+        }
+    }
+#else
+    (void) plan;
+#endif
 }
 
 /** Sleep as planned. Returns only in light sleep mode. */
@@ -902,6 +991,8 @@ static void sleepNow(const SleepPlan& plan)
     if (modemNeedsReset()) {
         /* The modem is not answering reliably; do not wait on it again. */
         modemForceResetPin();
+    } else if (s_radioOffByGps) {
+        /* Already detached; the next wake-up attaches again. */
     } else if (plan.radioOff) {
         modemRadioOff();
     } else {
@@ -938,6 +1029,7 @@ static void sleepNow(const SleepPlan& plan)
     modemSleep(plan.seconds, deepSleep);
 #endif
     /* Light sleep: a new cycle starts. */
+    s_radioOffByGps = false;
     s_sdCounted = false;
     s_failCounted = false;
     sdLogCycleStarted();
@@ -1067,6 +1159,7 @@ static void signTask(void* arg)
         if (lowBattery) {
             lowBatterySleep(true);
         }
+        gpsMaybeFix(plan);
         sleepNow(plan);
 
         /* Only reached in light sleep mode. */

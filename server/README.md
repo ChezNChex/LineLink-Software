@@ -131,11 +131,13 @@ From the control panel (or the API below, with the admin token):
 - **Settings**: stop id, the three poll intervals and their ETA thresholds,
   service hours, Sunday service, off-hours check-in interval, radio-off
   threshold, report interval, log level, battery charge current, low-battery shutdown and resume
-  voltages. Values are range checked on the
+  voltages, GPS interval (0 = off, the default). Values are range checked on the
   gateway and again on the sign.
 - **Fetch SD card log**: the sign uploads the last 4 KB of today's log file
   (or of the current cycle's log if the card is not working).
 - **Reboot sign**: full restart including a modem reset.
+- **Locate now (GPS)**: the sign takes one GPS fix at the end of its next
+  wake-up and reports the position on the wake-up after that.
 - **Stop charging**: the sign suspends the battery charger and keeps it
   suspended until "Resume charging" or a power cycle.
 - **Resume charging / clear alarm**: clears a latched charger safety alarm
@@ -166,7 +168,7 @@ curl -X POST http://localhost:8080/api/v1/devices/sign-01/commands -H "Authoriza
 | `GET /api/v1/devices` | admin | list signs |
 | `GET /api/v1/devices/<id>` | admin | one sign, settings, commands, events |
 | `PUT /api/v1/devices/<id>/config` | admin | change settings (only the keys given) |
-| `POST /api/v1/devices/<id>/commands` | admin | queue `reboot`, `logs`, `chg_stop` or `chg_resume` |
+| `POST /api/v1/devices/<id>/commands` | admin | queue `reboot`, `logs`, `chg_stop`, `chg_resume` or `locate` |
 | `GET /api/v1/devices/<id>/logs` | admin | uploaded log excerpts |
 | `GET /admin` | none (asks for the admin token) | control page |
 | `GET /healthz` | none | liveness |
@@ -199,8 +201,8 @@ curl -X POST http://localhost:8080/api/v1/devices/sign-01/commands -H "Authoriza
 - Avoid settings that make a sign check in less than once a day (a large
   "Report every N wake-ups" with long poll intervals): commands expire after
   24 hours.
-- A sign applies only range-checked settings and four commands (`reboot`,
-  `logs`, `chg_stop`, `chg_resume`), so a compromised gateway cannot do more
+- A sign applies only range-checked settings and five commands (`reboot`,
+  `logs`, `chg_stop`, `chg_resume`, `locate`), so a compromised gateway cannot do more
   than those. The charge current it can set is capped in the firmware
   (2.5 A, or lower with `LINELINK_CHARGER_MAX_MA`); it can clear a charger
   alarm, after which the sign re-checks the limits itself.

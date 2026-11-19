@@ -264,6 +264,30 @@ menu "LineLink"
 
     endmenu
 
+    menu "GPS"
+
+        config LINELINK_GPS_ENABLE
+            bool "Build in GPS position logging"
+            default y
+            help
+                Builds the code for taking a GPS fix with the modem's GNSS
+                receiver. It does nothing until the remote setting "GPS fix
+                every (hours)" is set above 0 or the "Locate now" command is
+                sent; both are off by default. Needs a GNSS antenna on the
+                Walter and CONFIG_WALTER_MODEM_ENABLE_GNSS=y.
+
+        config LINELINK_GPS_TIMEOUT_S
+            int "Longest wait for a GPS fix (s)"
+            range 30 180
+            default 120
+            depends on LINELINK_GPS_ENABLE
+            help
+                The modem's radio is busy and the sign stays awake for this
+                long when there is no sky view. A first fix after power-on
+                can need more than a minute.
+
+    endmenu
+
     menu "Battery charger (LTC4015)"
 
         config LINELINK_CHARGER_ENABLE

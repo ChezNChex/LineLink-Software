@@ -134,3 +134,25 @@ void modemForceResetPin();
  * when the time has passed. Light sleep returns after the time has passed.
  */
 void modemSleep(uint32_t seconds, bool deepSleep);
+
+struct GnssFix {
+    bool valid = false;
+    int32_t latE6 = 0;       ///< Latitude in millionths of a degree.
+    int32_t lonE6 = 0;
+    uint32_t accuracyM = 0;  ///< Estimated horizontal accuracy in metres.
+    uint32_t ttfS = 0;       ///< Seconds the receiver needed.
+    uint8_t sats = 0;
+    int64_t timestamp = 0;   ///< Unix time of the fix.
+    bool radioOff = false;   ///< The modem was detached from the network for the attempt.
+    const char* error = "";  ///< Why there is no fix.
+};
+
+/**
+ * Take one GPS fix. The modem cannot use LTE and GNSS at the same time, so
+ * this downloads fresh assistance data if needed, detaches from the network
+ * and leaves the radio off: call it last in a wake-up.
+ *
+ * @param timeoutS Longest time to wait for the satellites.
+ * @return true when `fix` holds a position.
+ */
+bool modemGnssFix(uint32_t timeoutS, GnssFix& fix);

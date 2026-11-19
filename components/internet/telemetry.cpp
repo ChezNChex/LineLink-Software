@@ -170,6 +170,14 @@ bool telemetrySend(const TelemetryReport& report, SignConfig& cfg, TelemetryRepl
             }
         }
     }
+    if (report.gpsValid) {
+        json.num("lat", report.gpsLatE6);
+        json.num("lon", report.gpsLonE6);
+        json.num("gps_acc", static_cast<long>(report.gpsAccuracyM));
+        json.num("gps_ts", static_cast<long>(report.gpsFixTime));
+        json.num("gps_ttf", static_cast<long>(report.gpsTtfS));
+        json.num("gps_sats", report.gpsSats);
+    }
     json.num("report_every", static_cast<long>(report.reportEvery));
     json.num("log_drop", static_cast<long>(report.logDropped));
     json.num("heap", static_cast<long>(report.heapMinFree));

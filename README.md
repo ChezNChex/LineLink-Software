@@ -159,6 +159,30 @@ current above 1.3 x the setting + 0.1 A, thermistor above 45 C or below 0 C).
 - Log lines are tagged `charger`; one line per wake-up shows voltages,
   currents, temperatures and the charger state.
 
+## GPS position
+
+Off by default. Switch it on per sign from the control panel:
+
+- **"GPS fix every (hours)"**: 0 = off (default), up to 168. 24 is a sensible
+  value for a sign that should not move.
+- **"Locate now (GPS)"**: one fix at the end of the sign's next wake-up,
+  whatever the setting.
+
+The modem cannot use LTE and GPS at the same time, so a fix is taken last in
+a wake-up, after the report: the sign downloads satellite assistance data if
+it is out of date, detaches from the network, waits up to 120 s for a fix and
+sleeps. The position is written to the SD log (`GPS: lat, lon, accuracy`) and
+sent with the **next** report; the dashboard's "Location" section shows it on
+a map. A fix that is due waits up to 6 hours for an off-hours sleep, when the
+radio is switched off anyway and the fix costs no extra network attach.
+
+- Needs a GNSS antenna on the Walter and a view of the sky. A failed attempt
+  is reported as `gps-fail:<reason>` and retried six hours later.
+- Each attempt keeps the sign awake with the radio busy for up to two to
+  three minutes, and the wake-up after it has to attach to the network again.
+  Daily is cheap; hourly is not.
+- No fix is taken while the battery is low or a cycle has failed.
+
 ## Low battery
 
 The charger measures the battery on every wake-up, before the modem starts.

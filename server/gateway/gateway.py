@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlparse
 
 MAX_BODY = 16 * 1024
 DEVICE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
-COMMANDS = ("reboot", "logs", "chg_stop", "chg_resume")
+COMMANDS = ("reboot", "logs", "chg_stop", "chg_resume", "locate")
 COMMAND_TTL_S = 24 * 3600
 MAX_PENDING_COMMANDS = 5
 # The firmware buffers at most 400 bytes of events, 5 bytes each at the least.
@@ -73,6 +73,7 @@ CONFIG_FIELDS = {
     "charge_ma": (1000, 250, 2500),
     "batt_low_mv": (3400, 3000, 3800),
     "batt_ok_mv": (3600, 3100, 4100),
+    "gps_every_h": (0, 0, 168),
 }
 
 # Battery charger (LTC4015). Millivolts, milliamps; tbat in tenths of a degree C.
@@ -81,6 +82,9 @@ CHARGER_FIELDS = (
     "tdie", "chg_st", "tbat",
 )
 
+# GPS fix: lat/lon in millionths of a degree, accuracy in metres, gps_ts = Unix time of the fix.
+GPS_FIELDS = ("lat", "lon", "gps_acc", "gps_ts", "gps_ttf", "gps_sats")
+
 # Telemetry JSON key -> column. Everything is an integer unless listed in TEXT_FIELDS.
 TELEMETRY_FIELDS = (
     "fw", "boot", "wake", "rst", "awake_ms", "last_awake_ms", "sleep_s", "sleep_why", "radio_off",
@@ -88,7 +92,7 @@ TELEMETRY_FIELDS = (
     "in_service", "fetch_ok", "http", "fetch_ms", "reg_ms", "n", "route", "eta", "fails",
     "wdt", "missed", "rsrp", "rsrq10", "mv", "psm", "sd_ok", "log_drop", "heap", "cfg_v",
     "ack",
-) + CHARGER_FIELDS
+) + CHARGER_FIELDS + GPS_FIELDS
 TEXT_FIELDS = {"fw": 24, "rst": 16, "sleep_why": 24, "route": 16}
 
 SCHEMA = """
@@ -148,7 +152,13 @@ CREATE TABLE IF NOT EXISTS telemetry (
     vsys          INTEGER,
     tdie          INTEGER,
     chg_st        INTEGER,
-    tbat          INTEGER
+    tbat          INTEGER,
+    lat           INTEGER,
+    lon           INTEGER,
+    gps_acc       INTEGER,
+    gps_ts        INTEGER,
+    gps_ttf       INTEGER,
+    gps_sats      INTEGER
 );
 CREATE INDEX IF NOT EXISTS telemetry_device_ts ON telemetry (device_id, ts);
 CREATE TABLE IF NOT EXISTS events (
@@ -251,7 +261,7 @@ class Store:
         self.db.executescript(SCHEMA)
         # Columns added after the first release.
         columns = [row[1] for row in self.db.execute("PRAGMA table_info(telemetry)")]
-        for column in ("radio_off", "report_every") + CHARGER_FIELDS:
+        for column in ("radio_off", "report_every") + CHARGER_FIELDS + GPS_FIELDS:
             if column not in columns:
                 self.db.execute("ALTER TABLE telemetry ADD COLUMN %s INTEGER" % column)
 
