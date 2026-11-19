@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LineLink sign control</title>
+<style>
+  :root {
+    --bg: #ffffff; --panel: #f4f5f7; --text: #1f2430; --muted: #5b6475;
+    --line: #d5d9e0; --accent: #2f6fde; --accent-text: #ffffff;
+    --ok: #1a7f4b; --warn: #b3540b; --bad: #c0362c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #181b1f; --panel: #22252b; --text: #d8dce4; --muted: #9aa3b2;
+      --line: #363b45; --accent: #5794f2; --accent-text: #0b0c0e;
+      --ok: #73bf69; --warn: #ff9830; --bad: #f2495c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 16px; margin: 0 0 12px; }
+  h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600;
+       text-transform: uppercase; letter-spacing: .04em; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+            padding: 14px; margin-bottom: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted);
+          flex: 1 1 150px; min-width: 0; }
+  input, select {
+    font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 4px; padding: 7px 8px; width: 100%;
+  }
+  input:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
+  }
+  button {
+    font: inherit; padding: 8px 14px; border-radius: 4px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); cursor: pointer;
+  }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+  dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 16px; margin: 0; }
+  dt { font-size: 12px; color: var(--muted); }
+  dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  #status { min-height: 20px; margin: 0 0 12px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+  pre { margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap;
+        overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>LineLink sign control</h1>
+
+<section id="login">
+  <h2>Sign in</h2>
+  <form id="loginForm" class="row">
+    <label>Admin token
+      <input id="token" type="password" autocomplete="off" required>
+    </label>
+    <button class="primary" type="submit">Unlock</button>
+  </form>
+  <p class="hint">The token is the gateway's LINELINK_ADMIN_TOKEN. It is kept in this browser tab only.</p>
+</section>
+
+<p id="status" role="status" aria-live="polite"></p>
+
+<div id="app" hidden>
+  <section>
+    <div class="row">
+      <label>Sign
+        <select id="device"></select>
+      </label>
+      <button id="refresh" type="button">Refresh</button>
+      <button id="logout" type="button">Lock</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Status</h2>
+    <dl id="summary"></dl>
+  </section>
+
+  <section>
+    <h2>Commands</h2>
+    <div class="row">
+      <button id="cmdLogs" type="button">Fetch SD card log</button>
+      <button id="cmdReboot" type="button">Reboot sign</button>
+      <button id="cmdChgStop" type="button">Stop charging</button>
+      <button id="cmdChgResume" type="button">Resume charging / clear alarm</button>
+    </div>
+    <p class="hint">Commands and settings are delivered the next time the sign reports, which can take up to its current sleep time (longer with "Report every N wake-ups" above 1). "acked" means the sign received the command.</p>
+    <table id="commands" hidden>
+      <thead><tr><th>#</th><th>Command</th><th>State</th><th>Created</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <form id="configForm">
+      <div class="grid" id="fields"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" type="submit">Save settings</button>
+        <button id="defaults" type="button">Fill in defaults</button>
+      </div>
+    </form>
+    <p class="hint" id="versions"></p>
+  </section>
+
+  <section>
+    <h2>Uploaded log</h2>
+    <pre id="logs">No log uploaded yet.</pre>
+  </section>
+</div>
+
+<script>
+"use strict";
+
+// name, label, default, min, max, kind
+var FIELDS = [
+  ["stop_id", "Stop id", 411, 1, 999999, "int"],
+  ["poll_near_s", "Poll interval, bus near (s)", 120, 30, 3600, "int"],
+  ["poll_mid_s", "Poll interval, bus mid (s)", 180, 30, 3600, "int"],
+  ["poll_far_s", "Poll interval, bus far / none (s)", 600, 30, 7200, "int"],
+  ["eta_near_min", "\"Near\" below (min)", 10, 1, 120, "int"],
+  ["eta_far_min", "\"Far\" from (min)", 15, 1, 240, "int"],
+  ["svc_start_min", "Service starts", 240, 0, 1439, "time"],
+  ["svc_end_min", "Service ends", 1380, 0, 1439, "time"],
+  ["sunday_off", "No service on Sunday", 1, 0, 1, "bool"],
+  ["offhours_checkin_s", "Off-hours check-in (s)", 21600, 300, 86400, "int"],
+  ["radio_off_s", "Radio off for sleeps from (s)", 1800, 300, 86400, "int"],
+  ["report_every", "Report every N wake-ups", 1, 1, 100, "int"],
+  ["log_level", "Log level", 3, 1, 4, "level"],
+  ["charge_ma", "Battery charge current (mA)", 1000, 250, 2500, "int"]
+];
+var LEVELS = { 1: "1 - error", 2: "2 - warning", 3: "3 - info", 4: "4 - debug" };
+
+var loadedConfig = {};   // Settings as last received, to send only what was changed.
+var gatewayHasConfig = false;
+var loadSerial = 0;      // Guards against answers that arrive out of order.
+var token = "";
+try { token = sessionStorage.getItem("linelink_admin") || ""; } catch (e) { token = ""; }
+
+function $(id) { return document.getElementById(id); }
+
+function setStatus(text, cls) {
+  var el = $("status");
+  el.textContent = text || "";
+  el.className = cls || "";
+}
+
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+function minutesToTime(m) { return pad(Math.floor(m / 60)) + ":" + pad(m % 60); }
+function timeToMinutes(t) {
+  var p = String(t).split(":");
+  return parseInt(p[0], 10) * 60 + parseInt(p[1], 10);
+}
+function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "-"; }
+function ago(ts) {
+  if (!ts) { return "never"; }
+  var s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 90) { return s + " s ago"; }
+  if (s < 5400) { return Math.round(s / 60) + " min ago"; }
+  return (s / 3600).toFixed(1) + " h ago";
+}
+
+function api(method, path, body) {
+  var options = { method: method, headers: { "Authorization": "Bearer " + token } };
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  return fetch("api/v1/" + path, options).then(function (response) {
+    return response.json().catch(function () { return {}; }).then(function (data) {
+      if (response.status === 401 && token) { lock(); throw new Error("The admin token was not accepted."); }
+      if (!response.ok) { throw new Error(data.error || ("HTTP " + response.status)); }
+      return data;
+    });
+  });
+}
+
+function lock() {
+  loadSerial++;   // Answers still on their way are no longer wanted.
+  token = "";
+  try { sessionStorage.removeItem("linelink_admin"); } catch (e) { /* ignore */ }
+  $("app").hidden = true;
+  $("login").hidden = false;
+}
+
+function buildFields() {
+  var host = $("fields");
+  FIELDS.forEach(function (f) {
+    var label = document.createElement("label");
+    label.textContent = f[1];
+    var input;
+    if (f[5] === "bool" || f[5] === "level") {
+      input = document.createElement("select");
+      var options = f[5] === "bool" ? { 1: "Yes", 0: "No" } : LEVELS;
+      Object.keys(options).forEach(function (value) {
+        var option = document.createElement("option");
+        option.value = value;
+        option.textContent = options[value];
+        input.appendChild(option);
+      });
+    } else {
+      input = document.createElement("input");
+      if (f[5] === "time") {
+        input.type = "time";
+      } else {
+        input.type = "number";
+        input.min = f[3];
+        input.max = f[4];
+        input.step = 1;
+      }
+      input.required = true;
+    }
+    input.id = "f_" + f[0];
+    label.appendChild(input);
+    host.appendChild(label);
+  });
+}
+
+function fillFields(config) {
+  FIELDS.forEach(function (f) {
+    var value = config[f[0]];
+    if (value === undefined) { value = f[2]; }
+    $("f_" + f[0]).value = f[5] === "time" ? minutesToTime(value) : String(value);
+  });
+}
+
+function readFields() {
+  var config = {};
+  FIELDS.forEach(function (f) {
+    var raw = $("f_" + f[0]).value;
+    var value = f[5] === "time" ? timeToMinutes(raw) : parseInt(raw, 10);
+    if (isNaN(value) || value < f[3] || value > f[4]) {
+      throw new Error(f[1] + " must be between " + f[3] + " and " + f[4] + ".");
+    }
+    config[f[0]] = value;
+  });
+  return config;
+}
+
+function addSummary(host, name, value, cls) {
+  var pair = document.createElement("div");
+  var dt = document.createElement("dt");
+  dt.textContent = name;
+  var dd = document.createElement("dd");
+  dd.textContent = value;
+  if (cls) { dd.className = cls; }
+  pair.appendChild(dt);
+  pair.appendChild(dd);
+  host.appendChild(pair);
+}
+
+function showDevice(d) {
+  var host = $("summary");
+  host.textContent = "";
+  var last = d.last || {};
+  var age = d.last_seen ? Date.now() / 1000 - d.last_seen : Infinity;
+  var expected = (last.sleep_s || 600) * (last.report_every || 1) * 2 + 300;
+  addSummary(host, "Last check-in", ago(d.last_seen), age > expected ? "bad" : "ok");
+  addSummary(host, "Firmware", d.fw || "-");
+  addSummary(host, "Next bus", typeof last.eta === "number" && last.eta >= 0 && last.route
+             ? last.route + " in " + last.eta + " min" : "none listed");
+  addSummary(host, "Last fetch", last.in_service ? (last.fetch_ok ? "ok" : "failed") : "off hours",
+             last.in_service && !last.fetch_ok ? "bad" : "");
+  addSummary(host, "Sleeping", last.sleep_s !== undefined && last.sleep_s !== null
+             ? last.sleep_s + " s (" + (last.sleep_why || "") + ")" : "-");
+  addSummary(host, "Signal (RSRP)", last.rsrp !== undefined && last.rsrp !== null ? last.rsrp + " dBm" : "-");
+  addSummary(host, "Supply", last.mv !== undefined && last.mv !== null ? last.mv + " mV" : "-");
+  var TRIPS = { 1: "battery overvoltage", 2: "overcurrent", 3: "battery too hot", 4: "battery too cold", 5: "stopped by command" };
+  if (last.chg === 1) {
+    addSummary(host, "Battery", typeof last.vbat === "number"
+               ? (last.vbat / 1000).toFixed(2) + " V, " + (last.ibat > 0 ? "+" : "") + last.ibat + " mA" : "not measured");
+    addSummary(host, "Charger",
+               last.chg_alarm ? "STOPPED: " + (TRIPS[last.chg_alarm] || "alarm " + last.chg_alarm)
+               : last.chg_hold ? "held: settings not applied (check jumpers)"
+               : "set to " + last.chg_ma + " mA",
+               last.chg_alarm ? "bad" : last.chg_hold ? "warn" : "ok");
+  } else if (last.chg === 0) {
+    addSummary(host, "Charger", "not answering", "warn");
+  }
+  addSummary(host, "Failures in a row", String(last.fails || 0), last.fails ? "warn" : "");
+  addSummary(host, "SD card", last.sd_ok === 1 ? "ok" : last.sd_ok === 0 ? "not written" : "n/a",
+             last.sd_ok === 1 ? "ok" : last.sd_ok === 0 ? "warn" : "");
+  addSummary(host, "Power saving (PSM)", last.psm === 1 ? "granted" : last.psm === 0 ? "refused by network" : "unknown",
+             last.psm === 0 ? "warn" : "");
+
+  loadedConfig = d.config;
+  gatewayHasConfig = d.cfg_version !== 0;
+  fillFields(d.config);
+  var synced = d.reported_cfg_v === d.cfg_version;
+  var running = d.reported_cfg_v === null ? "?" : d.reported_cfg_v;
+  $("versions").textContent = d.cfg_version === 0
+    ? "Nothing has been saved here yet: the sign keeps its own settings (version " + running +
+      "), which may differ from the defaults shown."
+    : "Settings version " + d.cfg_version + ", sign is running version " + running +
+      (synced ? " (in sync)." : " (waiting for the sign to check in).");
+
+  var table = $("commands");
+  var body = table.querySelector("tbody");
+  body.textContent = "";
+  (d.commands || []).forEach(function (c) {
+    var tr = document.createElement("tr");
+    [c.id, c.cmd, c.status, when(c.created_ts)].forEach(function (cell) {
+      var td = document.createElement("td");
+      td.textContent = cell;
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
+  table.hidden = !(d.commands && d.commands.length);
+  var stuck = (d.commands || []).some(function (c) {
+    return c.status === "pending" && c.id <= (d.last_ack || 0);
+  });
+  if (stuck) {
+    setStatus("A waiting command has a lower number than the last one this sign ran, so the sign " +
+              "will ignore it. This happens when the server clock was changed. Reboot the sign " +
+              "by hand or wait for the command to expire.", "warn");
+  }
+}
+
+function currentDevice() { return $("device").value; }
+
+function setEnabled(on) {
+  ["cmdLogs", "cmdReboot", "cmdChgStop", "cmdChgResume", "defaults"].forEach(function (id) { $(id).disabled = !on; });
+  $("configForm").querySelector("button[type=submit]").disabled = !on;
+}
+
+function loadDevice() {
+  var id = currentDevice();
+  var serial = ++loadSerial;
+  setEnabled(false);
+  if (!id) { return Promise.resolve(); }
+  return api("GET", "devices/" + encodeURIComponent(id)).then(function (d) {
+    if (serial !== loadSerial) { return null; }   // The user picked another sign meanwhile.
+    showDevice(d);
+    setEnabled(true);
+    return api("GET", "devices/" + encodeURIComponent(id) + "/logs?limit=40").catch(function () {
+      return [];   // The log view is optional, the controls stay usable.
+    });
+  }).then(function (chunks) {
+    if (chunks === null || serial !== loadSerial) { return; }
+    $("logs").textContent = chunks.length
+      ? chunks.map(function (c) { return c.text; }).join("")
+      : "No log uploaded yet.";
+  });
+}
+
+function loadDevices() {
+  return api("GET", "devices").then(function (list) {
+    var select = $("device");
+    var wanted = select.value || new URLSearchParams(location.search).get("device") || "";
+    select.textContent = "";
+    list.forEach(function (d) {
+      var option = document.createElement("option");
+      option.value = d.device_id;
+      option.textContent = d.device_id;
+      select.appendChild(option);
+    });
+    if (list.some(function (d) { return d.device_id === wanted; })) { select.value = wanted; }
+    $("login").hidden = true;
+    $("app").hidden = false;
+    if (!list.length) {
+      setEnabled(false);
+      throw new Error("No sign has checked in yet.");
+    }
+    return loadDevice();
+  });
+}
+
+var runSerial = 0;
+function run(promise, done) {
+  var mine = ++runSerial;
+  setStatus("Working...");
+  // Only the most recent action may write the status line.
+  promise.then(function () { if (mine === runSerial) { setStatus(done || "", done ? "ok" : ""); } })
+         .catch(function (error) { if (mine === runSerial) { setStatus(error.message, "bad"); } });
+}
+
+function sendCommand(cmd, question) {
+  if (question && !window.confirm(question)) { return; }
+  var id = currentDevice();
+  run(api("POST", "devices/" + encodeURIComponent(id) + "/commands", { cmd: cmd }).then(loadDevice),
+      "Command queued. It runs when the sign next checks in.");
+}
+
+$("loginForm").addEventListener("submit", function (event) {
+  event.preventDefault();
+  token = $("token").value.trim();
+  $("token").value = "";
+  try { sessionStorage.setItem("linelink_admin", token); } catch (e) { /* ignore */ }
+  run(loadDevices());
+});
+$("logout").addEventListener("click", lock);
+$("refresh").addEventListener("click", function () { run(loadDevices(), "Updated."); });
+$("device").addEventListener("change", function () { run(loadDevice()); });
+$("cmdLogs").addEventListener("click", function () { sendCommand("logs"); });
+$("cmdReboot").addEventListener("click", function () {
+  sendCommand("reboot", "Reboot " + currentDevice() + "?");
+});
+$("cmdChgStop").addEventListener("click", function () {
+  sendCommand("chg_stop", "Stop charging the battery of " + currentDevice() + "? It stays stopped until you resume it or the sign loses power.");
+});
+$("cmdChgResume").addEventListener("click", function () {
+  sendCommand("chg_resume", "Resume charging on " + currentDevice() + "? This clears a latched safety alarm; check why it tripped first.");
+});
+$("defaults").addEventListener("click", function () {
+  var config = {};
+  FIELDS.forEach(function (f) { config[f[0]] = f[2]; });
+  fillFields(config);
+  setStatus("Defaults filled in, press Save settings to apply them.");
+});
+$("configForm").addEventListener("submit", function (event) {
+  event.preventDefault();
+  var config;
+  try { config = readFields(); } catch (error) { setStatus(error.message, "bad"); return; }
+  var changes = {};
+  Object.keys(config).forEach(function (key) {
+    // Nothing saved on the gateway yet: what the sign runs is unknown, so
+    // send every field. Otherwise only what was changed.
+    if (!gatewayHasConfig || config[key] !== loadedConfig[key]) { changes[key] = config[key]; }
+  });
+  if (!Object.keys(changes).length) { setStatus("Nothing was changed."); return; }
+  var id = currentDevice();
+  run(api("PUT", "devices/" + encodeURIComponent(id) + "/config", changes).then(loadDevice),
+      "Settings saved. The sign applies them when it next checks in.");
+});
+
+buildFields();
+if (token) { run(loadDevices()); }
+</script>
+</body>
+</html>

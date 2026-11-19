@@ -1,0 +1,2251 @@
+{
+  "uid": "linelink-sign",
+  "title": "LineLink sign",
+  "tags": [
+    "linelink"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "1m",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "device",
+        "label": "Sign",
+        "type": "query",
+        "datasource": {
+          "type": "frser-sqlite-datasource",
+          "uid": "linelink-sqlite"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false,
+        "query": "SELECT device_id FROM devices ORDER BY device_id",
+        "definition": "SELECT device_id FROM devices ORDER BY device_id"
+      },
+      {
+        "name": "active_ma",
+        "label": "Awake current (mA)",
+        "type": "textbox",
+        "query": "90",
+        "current": {
+          "text": "90",
+          "value": "90"
+        },
+        "description": "Average current while the sign is awake. Placeholder until measured."
+      },
+      {
+        "name": "sleep_ua",
+        "label": "Sleep current, power saving (uA)",
+        "type": "textbox",
+        "query": "50",
+        "current": {
+          "text": "50",
+          "value": "50"
+        },
+        "description": "Current while the sign sleeps with the modem in PSM or the radio off, in microamps. Placeholder until measured."
+      },
+      {
+        "name": "sleep_nopsm_ua",
+        "label": "Sleep current, no power saving (uA)",
+        "type": "textbox",
+        "query": "2000",
+        "current": {
+          "text": "2000",
+          "value": "2000"
+        },
+        "description": "Current while the sign sleeps and the modem stays registered without PSM, in microamps. Placeholder until measured."
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "panels": [
+    {
+      "type": "row",
+      "title": "Now",
+      "collapsed": false,
+      "id": 1,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Overdue by",
+      "description": "Time past the sign's own planned check-in. Negative: not due yet, a queued command or setting is delivered in that many seconds. Red: the sign missed its check-in by 15 minutes.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT (CAST(strftime('%s','now') AS INTEGER) - ts) - COALESCE(sleep_s, 600) * COALESCE(report_every, 1) AS overdue FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT (CAST(strftime('%s','now') AS INTEGER) - ts) - COALESCE(sleep_s, 600) * COALESCE(report_every, 1) AS overdue FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 120
+              },
+              {
+                "color": "red",
+                "value": 900
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 2,
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Next bus",
+      "description": "What the sign showed at its last check-in.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT CASE WHEN sleep_why = 'no-clock' THEN 'no clock' WHEN in_service = 1 AND fetch_ok = 0 THEN 'fetch failed (HTTP ' || COALESCE(http, 0) || ')' WHEN eta >= 0 THEN COALESCE(NULLIF(route, ''), '?') || ' in ' || eta || ' min' WHEN in_service = 1 THEN 'none listed' ELSE 'off hours' END AS next_bus FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT CASE WHEN sleep_why = 'no-clock' THEN 'no clock' WHEN in_service = 1 AND fetch_ok = 0 THEN 'fetch failed (HTTP ' || COALESCE(http, 0) || ')' WHEN eta >= 0 THEN COALESCE(NULLIF(route, ''), '?') || ' in ' || eta || ' min' WHEN in_service = 1 THEN 'none listed' ELSE 'off hours' END AS next_bus FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 3,
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Awake duty cycle",
+      "description": "Measured share of time the sign was awake over the selected range. The prototype was awake 100 % of the time.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT 100.0 * SUM(awake) / SUM(span) AS duty FROM i",
+          "rawQueryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT 100.0 * SUM(awake) / SUM(span) AS duty FROM i",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 4,
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Est. average current (assumed currents)",
+      "description": "Estimate, not a measurement. Measured: time awake and asleep between reports, including wake-ups that never reported. Assumed: the three currents entered at the top of the dashboard (awake, asleep in power saving or radio off, asleep without power saving). Excludes the display.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT SUM((awake * MAX(CAST(${active_ma:sqlstring} AS REAL), 0) + (span - awake) * sleep_ua / 1000.0)) / SUM(span) AS ma FROM i",
+          "rawQueryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT SUM((awake * MAX(CAST(${active_ma:sqlstring} AS REAL), 0) + (span - awake) * sleep_ua / 1000.0)) / SUM(span) AS ma FROM i",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mA",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 5,
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Reports missed",
+      "description": "Reports that should have arrived in the selected range but did not, judged by gaps in the sign's wake-up counter: no network, modem trouble, watchdog, or gateway unreachable. The other panels only see wake-ups that reported.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT SUM(unreported) AS missing FROM i",
+          "rawQueryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT SUM(unreported) AS missing FROM i",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 10
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 6,
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Signal (RSRP)",
+      "description": "LTE reference signal power at the last check-in. Above -100 dBm is good, below -115 dBm is marginal.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT rsrp FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT rsrp FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dBm",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": -115
+              },
+              {
+                "color": "green",
+                "value": -100
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 7,
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Supply voltage",
+      "description": "Supply voltage as measured by the modem.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT mv / 1000.0 AS volts FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT mv / 1000.0 AS volts FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 8,
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 4,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Fetch success",
+      "description": "Of the in-service wake-ups that reported, the share that got departures from the transit site. Wake-ups that could not report are not counted here, see 'Reports missed'.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT 100.0 * SUM(fetch_ok) / COUNT(*) AS success FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND in_service = 1",
+          "rawQueryText": "SELECT 100.0 * SUM(fetch_ok) / COUNT(*) AS success FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND in_service = 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 90
+              },
+              {
+                "color": "green",
+                "value": 98
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 9,
+      "gridPos": {
+        "x": 4,
+        "y": 5,
+        "w": 4,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Power saving (PSM)",
+      "description": "Whether the mobile network granted LTE Power Saving Mode. Without it the modem draws more between polls.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT psm FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT psm FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "Granted",
+                  "color": "green"
+                },
+                "0": {
+                  "text": "Refused",
+                  "color": "orange"
+                },
+                "-1": {
+                  "text": "Unknown",
+                  "color": "text"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 10,
+      "gridPos": {
+        "x": 8,
+        "y": 5,
+        "w": 4,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "SD card log",
+      "description": "Whether the log of the wake-up before the last check-in was written to the SD card.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT sd_ok FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT sd_ok FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "OK",
+                  "color": "green"
+                },
+                "0": {
+                  "text": "Not written",
+                  "color": "orange"
+                }
+              }
+            },
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "n/a",
+                  "color": "text"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 11,
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 4,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Firmware",
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT fw FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT fw FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 12,
+      "gridPos": {
+        "x": 16,
+        "y": 5,
+        "w": 4,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Settings version",
+      "description": "Version of the settings stored on the gateway and whether the sign has picked them up. \"Sign's own\": nothing was saved on the gateway yet, the sign keeps what it has.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT CASE WHEN cfg_version = 0 THEN 'sign''s own (v' || COALESCE(reported_cfg_v, '?') || ')' WHEN reported_cfg_v = cfg_version THEN 'v' || cfg_version || ' (in sync)' ELSE 'v' || cfg_version || ' (pending, sign has v' || COALESCE(reported_cfg_v, '?') || ')' END AS version FROM devices WHERE device_id = ${device:sqlstring}",
+          "rawQueryText": "SELECT CASE WHEN cfg_version = 0 THEN 'sign''s own (v' || COALESCE(reported_cfg_v, '?') || ')' WHEN reported_cfg_v = cfg_version THEN 'v' || cfg_version || ' (in sync)' ELSE 'v' || cfg_version || ' (pending, sign has v' || COALESCE(reported_cfg_v, '?') || ')' END AS version FROM devices WHERE device_id = ${device:sqlstring}",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 13,
+      "gridPos": {
+        "x": 20,
+        "y": 5,
+        "w": 4,
+        "h": 3
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Power",
+      "collapsed": false,
+      "id": 14,
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Estimated average current between reports (assumed currents)",
+      "description": "Estimate, not a measurement. Measured: time awake and asleep between reports, including wake-ups that never reported. Assumed: the three currents entered at the top of the dashboard (awake, asleep in power saving or radio off, asleep without power saving). Excludes the display.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT ts AS time, (awake * MAX(CAST(${active_ma:sqlstring} AS REAL), 0) + (span - awake) * sleep_ua / 1000.0) / span AS \"Estimated mA\" FROM i ORDER BY ts",
+          "rawQueryText": "WITH r AS (SELECT id, ts, wake, boot, last_awake_ms, COALESCE(report_every, 1) AS rep, LAG(ts) OVER w AS pts, LAG(wake) OVER w AS pwake, LAG(boot) OVER w AS pboot, LAG(radio_off) OVER w AS proff, LAG(psm) OVER w AS ppsm FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 - 86400 AND ts < $__to / 1000 WINDOW w AS (ORDER BY ts, id)), i AS (SELECT ts, ts - pts AS span, MIN(last_awake_ms / 1000.0 * (CASE WHEN wake > pwake AND boot >= pboot THEN wake - pwake ELSE 1 END), ts - pts) AS awake, CASE WHEN wake > pwake AND boot >= pboot THEN MAX((wake - pwake) / rep - 1, 0) ELSE 0 END AS unreported, CASE WHEN proff = 1 OR ppsm = 1 THEN MAX(CAST(${sleep_ua:sqlstring} AS REAL), 0) ELSE MAX(CAST(${sleep_nopsm_ua:sqlstring} AS REAL), 0) END AS sleep_ua FROM r WHERE pts IS NOT NULL AND ts > pts AND last_awake_ms IS NOT NULL AND ts >= $__from / 1000) SELECT ts AS time, (awake * MAX(CAST(${active_ma:sqlstring} AS REAL), 0) + (span - awake) * sleep_ua / 1000.0) / span AS \"Estimated mA\" FROM i ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mA",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 15,
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Time awake and planned sleep",
+      "description": "Previous wake-up, total: full length of the wake-up before this report, also when it failed. Planned sleep is on the right axis.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, last_awake_ms / 1000.0 AS \"Previous wake-up, total\", awake_ms / 1000.0 AS \"This wake-up until report\", sleep_s AS \"Planned sleep\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, last_awake_ms / 1000.0 AS \"Previous wake-up, total\", awake_ms / 1000.0 AS \"This wake-up until report\", sleep_s AS \"Planned sleep\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Planned sleep"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 16,
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Where the awake time goes",
+      "description": "Registration is near zero when the modem stayed attached through sleep and tens of seconds after the radio was off.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, reg_ms / 1000.0 AS \"Network registration\", fetch_ms / 1000.0 AS \"Transit request\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, reg_ms / 1000.0 AS \"Network registration\", fetch_ms / 1000.0 AS \"Transit request\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 17,
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Supply voltage",
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, mv / 1000.0 AS \"Supply\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND mv IS NOT NULL ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, mv / 1000.0 AS \"Supply\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND mv IS NOT NULL ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 18,
+      "gridPos": {
+        "x": 8,
+        "y": 17,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Power saving granted and radio off",
+      "description": "PSM: 1 granted, 0 refused, -1 not reported yet. Sleeps with neither PSM nor radio off use the higher 'no power saving' sleep current in the estimate.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, psm AS \"PSM granted (1 = yes)\", radio_off AS \"Radio off for this sleep\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, psm AS \"PSM granted (1 = yes)\", radio_off AS \"Radio off for this sleep\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 19,
+      "gridPos": {
+        "x": 16,
+        "y": 17,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Battery and charger",
+      "collapsed": false,
+      "id": 20,
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Battery",
+      "description": "Battery voltage measured by the charger at the last report.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT vbat / 1000.0 AS volts FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT vbat / 1000.0 AS volts FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 3.4
+              },
+              {
+                "color": "green",
+                "value": 3.6
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 21,
+      "gridPos": {
+        "x": 0,
+        "y": 25,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Battery current",
+      "description": "Positive: charging. Negative: the sign is running from the battery. Read while the sign is awake, so it is not the average.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ibat AS ma FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT ibat AS ma FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mA",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 22,
+      "gridPos": {
+        "x": 4,
+        "y": 25,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Charger",
+      "description": "STOPPED: the firmware suspended the charger after a safety limit was exceeded; it stays stopped until 'Resume charging' in the control panel. HELD: the charge settings could not be written (wrong chemistry jumpers or bus errors).",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT CASE WHEN chg IS NULL THEN 'not reported' WHEN chg = 0 THEN 'NOT ANSWERING' WHEN chg_alarm = 1 THEN 'STOPPED: overvoltage' WHEN chg_alarm = 2 THEN 'STOPPED: overcurrent' WHEN chg_alarm = 3 THEN 'STOPPED: too hot' WHEN chg_alarm = 4 THEN 'STOPPED: too cold' WHEN chg_alarm = 5 THEN 'stopped by command' WHEN chg_alarm > 0 THEN 'STOPPED: alarm' WHEN chg_hold = 1 THEN 'HELD: settings not applied' WHEN chg_st IS NULL THEN 'not measured' WHEN chg_st & 1 THEN 'battery short' WHEN chg_st & 2 THEN 'battery missing' WHEN chg_st & 4 THEN 'charge time exceeded' WHEN chg_st & 256 THEN 'suspended' WHEN chg_st & 32 THEN 'paused (temperature)' WHEN chg_st & 128 THEN 'precharge' WHEN chg_st & 64 THEN 'charging' WHEN chg_st & 8 THEN 'full (current tapered)' WHEN chg_st & 16 THEN 'full (timer)' ELSE 'idle' END AS state FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT CASE WHEN chg IS NULL THEN 'not reported' WHEN chg = 0 THEN 'NOT ANSWERING' WHEN chg_alarm = 1 THEN 'STOPPED: overvoltage' WHEN chg_alarm = 2 THEN 'STOPPED: overcurrent' WHEN chg_alarm = 3 THEN 'STOPPED: too hot' WHEN chg_alarm = 4 THEN 'STOPPED: too cold' WHEN chg_alarm = 5 THEN 'stopped by command' WHEN chg_alarm > 0 THEN 'STOPPED: alarm' WHEN chg_hold = 1 THEN 'HELD: settings not applied' WHEN chg_st IS NULL THEN 'not measured' WHEN chg_st & 1 THEN 'battery short' WHEN chg_st & 2 THEN 'battery missing' WHEN chg_st & 4 THEN 'charge time exceeded' WHEN chg_st & 256 THEN 'suspended' WHEN chg_st & 32 THEN 'paused (temperature)' WHEN chg_st & 128 THEN 'precharge' WHEN chg_st & 64 THEN 'charging' WHEN chg_st & 8 THEN 'full (current tapered)' WHEN chg_st & 16 THEN 'full (timer)' ELSE 'idle' END AS state FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 23,
+      "gridPos": {
+        "x": 8,
+        "y": 25,
+        "w": 8,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Charge current setting",
+      "description": "Charge current the chip is set to (nearest step to the 'Battery charge current' setting).",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT chg_ma AS ma FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT chg_ma AS ma FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mA",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 24,
+      "gridPos": {
+        "x": 16,
+        "y": 25,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Settings re-applied",
+      "description": "Times since power-on the charger had lost its settings and the sign wrote them again. Expected: 1 after power-on. A number that keeps rising means the charger loses power or resets.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT chg_rst AS n FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "rawQueryText": "SELECT chg_rst AS n FROM telemetry WHERE device_id = ${device:sqlstring} ORDER BY ts DESC, id DESC LIMIT 1",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "id": 25,
+      "gridPos": {
+        "x": 20,
+        "y": 25,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Battery voltage",
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, vbat / 1000.0 AS \"Battery\", vsys / 1000.0 AS \"System\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND vbat IS NOT NULL ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, vbat / 1000.0 AS \"Battery\", vsys / 1000.0 AS \"System\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND vbat IS NOT NULL ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 26,
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Battery and input current",
+      "description": "Sampled once per report while the sign is awake.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, ibat AS \"Battery (+ charging)\", iin AS \"Input\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND ibat IS NOT NULL ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, ibat AS \"Battery (+ charging)\", iin AS \"Input\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND ibat IS NOT NULL ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mA",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 27,
+      "gridPos": {
+        "x": 8,
+        "y": 29,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Input voltage and temperatures",
+      "description": "Temperatures are on the right axis. No battery temperature: thermistor open or shorted.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, vin / 1000.0 AS \"Input (solar)\", tbat / 10.0 AS \"Battery temperature\", tdie AS \"Charger chip temperature\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND vin IS NOT NULL ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, vin / 1000.0 AS \"Input (solar)\", tbat / 10.0 AS \"Battery temperature\", tdie AS \"Charger chip temperature\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND vin IS NOT NULL ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Battery temperature"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "celsius"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Charger chip temperature"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "celsius"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 28,
+      "gridPos": {
+        "x": 16,
+        "y": 29,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Connectivity and service",
+      "collapsed": false,
+      "id": 29,
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Signal",
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, rsrp AS \"RSRP\", rsrq10 / 10.0 AS \"RSRQ\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND rsrp IS NOT NULL ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, rsrp AS \"RSRP\", rsrq10 / 10.0 AS \"RSRQ\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND rsrp IS NOT NULL ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dBm",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "RSRQ"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dB"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 30,
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Next bus ETA and departures listed",
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, CASE WHEN eta >= 0 THEN eta END AS \"Next bus ETA\", n AS \"Departures listed\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND in_service = 1 ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, CASE WHEN eta >= 0 THEN eta END AS \"Next bus ETA\", n AS \"Departures listed\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 AND in_service = 1 ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Departures listed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 31,
+      "gridPos": {
+        "x": 12,
+        "y": 37,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Problems",
+      "description": "As reported once the sign got through again. Failures and undelivered reports return to zero when things work; watchdog trips and boots count up since power-on.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, fails AS \"Failures in a row\", missed AS \"Reports not delivered\", wdt AS \"Watchdog trips (total)\", boot AS \"Boots (total)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "rawQueryText": "SELECT ts AS time, fails AS \"Failures in a row\", missed AS \"Reports not delivered\", wdt AS \"Watchdog trips (total)\", boot AS \"Boots (total)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "pointSize": 4,
+            "spanNulls": 3600000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 32,
+      "gridPos": {
+        "x": 0,
+        "y": 44,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Reports by sleep reason",
+      "description": "near / mid / far: next bus distance. no-departures: nothing listed. off-hours: outside service. retry / no-clock: a failed wake-up.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT sleep_why AS \"Sleep reason\", COUNT(*) AS \"Reports\", ROUND(AVG(awake_ms) / 1000.0, 1) AS \"Avg awake until report (s)\", ROUND(AVG(sleep_s)) AS \"Avg sleep (s)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 GROUP BY sleep_why ORDER BY 2 DESC",
+          "rawQueryText": "SELECT sleep_why AS \"Sleep reason\", COUNT(*) AS \"Reports\", ROUND(AVG(awake_ms) / 1000.0, 1) AS \"Avg awake until report (s)\", ROUND(AVG(sleep_s)) AS \"Avg sleep (s)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 GROUP BY sleep_why ORDER BY 2 DESC",
+          "timeColumns": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 33,
+      "gridPos": {
+        "x": 12,
+        "y": 44,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Events and logs",
+      "collapsed": false,
+      "id": 34,
+      "gridPos": {
+        "x": 0,
+        "y": 51,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "table",
+      "title": "Events",
+      "description": "Boots, failures, watchdog trips, applied settings and executed commands. The time is when the gateway received them: events from an outage all arrive with the first report after it.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, message AS \"Event\" FROM events WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts DESC, id DESC LIMIT 200",
+          "rawQueryText": "SELECT ts AS time, message AS \"Event\" FROM events WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts DESC, id DESC LIMIT 200",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 35,
+      "gridPos": {
+        "x": 0,
+        "y": 52,
+        "w": 8,
+        "h": 9
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Recent reports",
+      "description": "Raw fields of the latest reports for diagnosis.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT ts AS time, rst AS \"Reset\", sleep_why AS \"Sleep\", http AS \"HTTP\", fails AS \"Fails\", ROUND(last_awake_ms / 1000.0, 1) AS \"Prev awake (s)\", heap AS \"Min heap\", log_drop AS \"Log bytes lost (total)\", ts - device_ts AS \"Clock skew (s)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts DESC, id DESC LIMIT 50",
+          "rawQueryText": "SELECT ts AS time, rst AS \"Reset\", sleep_why AS \"Sleep\", http AS \"HTTP\", fails AS \"Fails\", ROUND(last_awake_ms / 1000.0, 1) AS \"Prev awake (s)\", heap AS \"Min heap\", log_drop AS \"Log bytes lost (total)\", ts - device_ts AS \"Clock skew (s)\" FROM telemetry WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY ts DESC, id DESC LIMIT 50",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 36,
+      "gridPos": {
+        "x": 8,
+        "y": 52,
+        "w": 16,
+        "h": 9
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Uploaded SD card log",
+      "description": "Log excerpts fetched with the 'Fetch SD card log' command in the control panel below. Use the cell's inspect icon to read a whole excerpt.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT MIN(ts) AS time, cmd_id AS \"Command #\", group_concat(text, '') AS \"Log\" FROM (SELECT * FROM logs WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY cmd_id, off) GROUP BY cmd_id ORDER BY cmd_id DESC LIMIT 10",
+          "rawQueryText": "SELECT MIN(ts) AS time, cmd_id AS \"Command #\", group_concat(text, '') AS \"Log\" FROM (SELECT * FROM logs WHERE device_id = ${device:sqlstring} AND ts >= $__from / 1000 AND ts < $__to / 1000 ORDER BY cmd_id, off) GROUP BY cmd_id ORDER BY cmd_id DESC LIMIT 10",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Log"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto",
+                  "wrapText": true
+                }
+              },
+              {
+                "id": "custom.inspect",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Command #"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 37,
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Fleet and remote management",
+      "collapsed": false,
+      "id": 38,
+      "gridPos": {
+        "x": 0,
+        "y": 71,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "type": "table",
+      "title": "Signs",
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT device_id AS \"Sign\", last_seen AS time, fw AS \"Firmware\", cfg_version AS \"Settings version\", reported_cfg_v AS \"Running version\" FROM devices ORDER BY device_id",
+          "rawQueryText": "SELECT device_id AS \"Sign\", last_seen AS time, fw AS \"Firmware\", cfg_version AS \"Settings version\", reported_cfg_v AS \"Running version\" FROM devices ORDER BY device_id",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 39,
+      "gridPos": {
+        "x": 0,
+        "y": 72,
+        "w": 12,
+        "h": 6
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Commands",
+      "description": "pending: waiting for the sign to check in. sent: delivered. acked: received by the sign. expired: not picked up within 24 hours.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "linelink-sqlite"
+          },
+          "refId": "A",
+          "queryType": "table",
+          "queryText": "SELECT id AS \"#\", created_ts AS time, cmd AS \"Command\", status AS \"State\", sent_ts AS \"Sent\", acked_ts AS \"Acked\" FROM commands WHERE device_id = ${device:sqlstring} ORDER BY id DESC LIMIT 20",
+          "rawQueryText": "SELECT id AS \"#\", created_ts AS time, cmd AS \"Command\", status AS \"State\", sent_ts AS \"Sent\", acked_ts AS \"Acked\" FROM commands WHERE device_id = ${device:sqlstring} ORDER BY id DESC LIMIT 20",
+          "timeColumns": [
+            "time",
+            "Sent",
+            "Acked"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "id": 40,
+      "gridPos": {
+        "x": 12,
+        "y": 72,
+        "w": 12,
+        "h": 6
+      },
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "linelink-sqlite"
+      }
+    },
+    {
+      "type": "text",
+      "title": "Control panel",
+      "id": 41,
+      "gridPos": {
+        "x": 0,
+        "y": 78,
+        "w": 24,
+        "h": 24
+      },
+      "description": "Change settings and send commands. Served by the LineLink gateway at http://localhost:8080; if your browser reaches the gateway elsewhere, replace that address in linelink.json (see server/README.md).",
+      "options": {
+        "mode": "html",
+        "content": "<p><a href=\"http://localhost:8080/admin?device=${device:percentencode}\" target=\"_blank\" rel=\"noopener\">Open the control panel in a new tab</a></p>\n<iframe src=\"http://localhost:8080/admin?device=${device:percentencode}\" title=\"LineLink sign control\" style=\"width:100%;height:calc(100% - 3em);min-height:700px;border:0\"></iframe>"
+      }
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+# Project defaults for LineLink on the DPTechnics Walter (ESP32-S3 + Sequans GM02SP).
+#
+# These only apply when no `sdkconfig` exists yet. If you already built the
+# project, delete `sdkconfig` (or run `idf.py fullclean` and delete it) so
+# they take effect, or set the same options in `idf.py menuconfig`.
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# Flash of the Walter module
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# --- Power ---
+# The sign only parses ~10 KB of HTML per wake-up, 80 MHz is plenty and roughly
+# halves the CPU current while awake compared to 240 MHz.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=80
+# One core is enough (the modem library pins its tasks to core 0 anyway).
+CONFIG_FREERTOS_UNICORE=y
+# Wake from deep sleep faster: skip the image checksum and the bootloader chatter.
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# --- Logging ---
+# No colour escape codes, they would end up in the SD card log files.
+CONFIG_LOG_COLORS=n
+# Log lines carry the time of day instead of milliseconds since wake-up.
+CONFIG_LOG_TIMESTAMP_SOURCE_SYSTEM=y
+# Quiet start-up; the firmware raises its own level to info (remote setting log_level).
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+# Allows raising the log level to debug remotely (log_level 4).
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+
+# --- Walter modem library: only HTTP is used ---
+CONFIG_BLUECHERRY_ENABLE=n
+CONFIG_WALTER_MODEM_ENABLE_GNSS=n
+CONFIG_WALTER_MODEM_ENABLE_COAP=n
+CONFIG_WALTER_MODEM_ENABLE_MQTT=n
+CONFIG_WALTER_MODEM_ENABLE_SOCKETS=n
+CONFIG_WALTER_MODEM_ENABLE_HTTP=y
+
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

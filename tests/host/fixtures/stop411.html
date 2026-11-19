@@ -1,0 +1,479 @@
+<div id="map_stop_popup" class="map-popup">
+    <div class="content" data-role="content">
+<a href="https://maps.google.com?daddr=,&dirflg=w&saddr=Current+Location" class="walking" target="_blank" onclick=' window.open(this.href);return false; '>
+    <img src="/InfoPoint/Content/images/walkingIcon.png" />
+</a>
+<h2 class="heading"> - Stop 411</h2>
+<p id="StopID" hidden>411</p>
+
+
+
+<!-- ONLY GET ROUTES THAT ARE SELECTED IF APPLICABLE -->
+
+<!-- GET SELECTED FREQUENCY SERVICES IF APPLICABLE -->
+
+<!-- GET ROUTES THAT ARE NOT SELECTED IF APPLICABLE -->
+        <div id="other_routes" class="departures">
+            <div class="heading">Scheduled Departures - Other Routes</div>
+            <div class="grid-wrapper">
+
+<table class="departures-status-grid">
+<thead>
+<tr>
+	<th data-field="Route">
+		&nbsp;&nbsp;&nbsp;Route
+	</th>
+	<th data-field="Direction">
+		Dir
+	</th>
+		<th data-field="Bus">
+			Bus
+		</th>
+	<th data-field="Destination">
+		Destination
+	</th>
+		<th data-field="SDT" class="grid-header-sdt">
+			SDT
+		</th>
+	<th data-field="EDT" class="grid-header-edt">
+		EDT
+	</th>
+		<th data-field="Status" class="grid-header-status">
+			Status
+		</th>
+</tr>
+</thead>
+<tbody>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #F35C29; color: #FFFFFF;">
+					21
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-ob">
+			OB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     >
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(1290, 21);return false;">
+						3290
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">21 WSU Outbound</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(21, 'OB', '11/18/2026 12:51:19 PM', $(this).closest('div.content').find('#StopID').text());return false;">12:51 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell late">
+12:53 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell late">
+				Late
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #F35C29; color: #FFFFFF;">
+					21
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-ob">
+			OB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     style="display: none;">
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(0, 21);return false;">
+						
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">21 WSU Outbound</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(21, 'OB', '11/18/2026 1:21:19 PM', $(this).closest('div.content').find('#StopID').text());return false;">1:21 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+1:21 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #F35C29; color: #FFFFFF;">
+					21
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-ob">
+			OB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     >
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(2804, 22);return false;">
+						2804
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">21 WSU Outbound</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(21, 'OB', '11/18/2026 1:51:19 PM', $(this).closest('div.content').find('#StopID').text());return false;">1:51 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+1:51 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #FFCB05; color: #FFFFFF;">
+					202
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-nb">
+			NB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     style="display: none;">
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(0, 2021);return false;">
+						
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">202 Northbound</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(2021, 'NB', '11/18/2026 12:47:42 PM', $(this).closest('div.content').find('#StopID').text());return false;">12:47 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+12:47 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #FFCB05; color: #FFFFFF;">
+					202
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-nb">
+			NB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     style="display: none;">
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(0, 2021);return false;">
+						
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">202 Northbound</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(2021, 'NB', '11/18/2026 1:47:42 PM', $(this).closest('div.content').find('#StopID').text());return false;">1:47 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+1:47 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #FFCB05; color: #FFFFFF;">
+					202
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-nb">
+			NB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     style="display: none;">
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(0, 2021);return false;">
+						
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">202 Northbound</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(2021, 'NB', '11/18/2026 2:47:42 PM', $(this).closest('div.content').find('#StopID').text());return false;">2:47 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+2:47 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #FFCB05; color: #ffffff;">
+					2022
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-nb">
+			NB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     >
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(1790, 2022);return false;">
+						3790
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">Deurksen FA to MetroPlex</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(2022, 'NB', '11/18/2026 1:10:12 PM', $(this).closest('div.content').find('#StopID').text());return false;">1:10 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+1:10 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #FFCB05; color: #ffffff;">
+					2022
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-nb">
+			NB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     >
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(1790, 2022);return false;">
+						3790
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">Deurksen FA to MetroPlex</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(2022, 'NB', '11/18/2026 1:40:12 PM', $(this).closest('div.content').find('#StopID').text());return false;">1:40 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+1:40 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+	<tr>
+	<td>
+		<div class="route-cell">
+
+			<div class="route-id-container">
+				<div class="route-abbr" style="background-color: #FFCB05; color: #ffffff;">
+					2022
+				</div>
+			</div>
+		</div>
+	</td>
+	<td>
+		<div class="direction-cell dir dir-nb">
+			NB
+		</div>
+	</td>
+		<td>
+			<div class="bus-cell"
+			     >
+					<a href="#" onclick="MyAvail.Map.showMarkerByVehicleID(1790, 2022);return false;">
+						3790
+					</a>
+			</div>
+		</td>
+	<td>
+		<div class="destination-cell">Deurksen FA to MetroPlex</div>
+	</td>
+		<td>
+				<div class="sdt-cell">
+					<a href="#" onclick="MyAvail.Alert.createAlertFromStopDetail(2022, 'NB', '11/18/2026 2:10:12 PM', $(this).closest('div.content').find('#StopID').text());return false;">2:10 PM</a>
+				</div>
+		</td>
+	<td>
+
+		    <div class="edt-cell ontime">
+2:10 PM
+		    </div>
+
+	</td>
+		<td>
+
+			<div class="status-cell ontime">
+				Ontime
+			</div>
+		</td>
+	</tr>
+</tbody>
+</table>
+            </div>
+        </div>
+
+<!-- GET UNSELECTED FREQUENCY SERVICES IF APPLICABLE -->
+    <div class="last-updated">
+        <span class="heading">Last Updated:</span>
+        11/18/2026 12:44 PM
+    </div>
+
+    </div>
+    <div class="left-container"></div>
+    <div align="right">
+        <h4 class="heading">
+                <a href="/InfoPoint/Stops/Stop/411" data-ajax="false">Open Page to Bookmark</a>
+        </h4>
+    </div>
+</div>

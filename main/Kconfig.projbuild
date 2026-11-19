@@ -1,0 +1,313 @@
+menu "LineLink"
+
+    config LINELINK_FW_VERSION
+        string "Firmware version"
+        default "3.0.0"
+        help
+            Reported to the gateway so the dashboard shows what each sign runs.
+
+    config LINELINK_TIMEZONE
+        string "Time zone (POSIX TZ string)"
+        default "CST6CDT,M3.2.0,M11.1.0"
+        help
+            Time zone of the transit system including the daylight saving
+            rules. The default is US Central time.
+
+    menu "Power"
+
+        config LINELINK_DEEP_SLEEP
+            bool "Deep sleep between polls"
+            default y
+            help
+                Deep sleep powers the ESP32 down completely between polls
+                (about 10 uA) and restarts the firmware on wake-up. Disable to
+                use light sleep (about 1 mA), which keeps RAM and GPIO state
+                alive. Use light sleep if the display has to be driven
+                continuously by the ESP32.
+
+        config LINELINK_FAST_DEEP_SLEEP
+            bool "Skip the modem library's 1 s delay before deep sleep"
+            default n
+            depends on LINELINK_DEEP_SLEEP
+            help
+                The modem library waits one second and saves its PDP context
+                bookkeeping before deep sleep. LineLink does not need either,
+                so skipping them saves about one second awake per cycle.
+                Left off by default because it leaves the vendor's sleep path;
+                enable it once the sign is confirmed to work on the bench.
+
+        config LINELINK_PSM_ENABLE
+            bool "Request LTE Power Saving Mode"
+            default y
+            help
+                Lets the modem sleep between polls while staying registered to
+                the network. The network decides whether it is granted; the
+                result is logged and reported in telemetry.
+
+        config LINELINK_PSM_TAU
+            string "Requested periodic TAU (T3412, 8 bit string)"
+            default "00000110"
+            depends on LINELINK_PSM_ENABLE
+            help
+                3GPP encoded timer. The default is 6 x 10 minutes = 1 hour.
+
+        config LINELINK_PSM_ACTIVE
+            string "Requested active time (T3324, 8 bit string)"
+            default "00000001"
+            depends on LINELINK_PSM_ENABLE
+            help
+                3GPP encoded timer, how long the modem stays reachable after
+                sending data. The default is 1 x 2 seconds.
+
+        config LINELINK_EDRX_ENABLE
+            bool "Request eDRX"
+            default y
+            help
+                Lowers the modem's idle current on networks that refuse PSM.
+
+        config LINELINK_EDRX_VALUE
+            string "Requested eDRX cycle (4 bit string)"
+            default "1101"
+            depends on LINELINK_EDRX_ENABLE
+
+        config LINELINK_EDRX_PTW
+            string "Requested paging time window (4 bit string)"
+            default "0000"
+            depends on LINELINK_EDRX_ENABLE
+
+    endmenu
+
+    menu "Timeouts"
+
+        config LINELINK_CYCLE_TIMEOUT_S
+            int "Longest time awake per cycle (seconds)"
+            range 120 1800
+            default 360
+            help
+                If a wake cycle takes longer than this the sign gives up, goes
+                back to sleep and fully resets the modem on the next wake-up.
+                This keeps a hung modem from draining the battery.
+
+        config LINELINK_NETWORK_TIMEOUT_S
+            int "Network registration timeout (seconds)"
+            range 30 600
+            default 180
+
+        config LINELINK_HTTP_TIMEOUT_S
+            int "HTTP response timeout (seconds)"
+            range 15 120
+            default 45
+
+    endmenu
+
+    menu "SD card logging"
+
+        config LINELINK_LOG_BUFFER_BYTES
+            int "RAM log buffer (bytes)"
+            range 4096 65536
+            default 8192
+            help
+                Log output of one wake cycle is collected here and written to
+                the card in one go.
+
+        config LINELINK_SD_ENABLE
+            bool "Write debug logs to an SD card (SD-MMC, 1-bit)"
+            default y
+
+        config LINELINK_SD_PIN_CLK
+            int "SD CLK GPIO"
+            default 5
+            depends on LINELINK_SD_ENABLE
+
+        config LINELINK_SD_PIN_CMD
+            int "SD CMD GPIO"
+            default 4
+            depends on LINELINK_SD_ENABLE
+
+        config LINELINK_SD_PIN_D0
+            int "SD DAT0 GPIO"
+            default 6
+            depends on LINELINK_SD_ENABLE
+
+        config LINELINK_SD_PIN_POWER
+            int "SD power enable GPIO (-1 = card is always powered)"
+            range -1 21
+            default 0
+            depends on LINELINK_SD_ENABLE
+            help
+                GPIO that switches the card's supply. On the walter-link
+                board this is IO0, the Walter's 3.3 V output enable, so the
+                card is only powered while it is being written. Must be
+                GPIO 0 to 21: only those keep their level during deep sleep.
+
+                IO0 also powers the display. When the display code is merged
+                the two must share this pin: the log writer switches the
+                supply off after every write.
+
+        config LINELINK_SD_POWER_ACTIVE_LOW
+            bool "SD power enable is active low"
+            default y
+            depends on LINELINK_SD_ENABLE && LINELINK_SD_PIN_POWER >= 0
+
+        config LINELINK_SD_FREQ_KHZ
+            int "SD clock (kHz)"
+            range 400 20000
+            default 20000
+            depends on LINELINK_SD_ENABLE
+
+        config LINELINK_SD_KEEP_FILES
+            int "Daily log files to keep"
+            range 1 365
+            default 30
+            depends on LINELINK_SD_ENABLE
+
+        config LINELINK_SD_MAX_FILE_KB
+            int "Largest daily log file (KB)"
+            range 64 1048576
+            default 4096
+            depends on LINELINK_SD_ENABLE
+
+    endmenu
+
+    menu "Gateway (telemetry and remote management)"
+
+        config LINELINK_GATEWAY_ENABLE
+            bool "Report to the LineLink gateway"
+            default n
+            help
+                Sends telemetry to the gateway in server/ and applies the
+                configuration and commands it returns. Feeds the Grafana
+                dashboard.
+
+        config LINELINK_GATEWAY_HOST
+            string "Gateway host name or IP address"
+            default ""
+            depends on LINELINK_GATEWAY_ENABLE
+
+        config LINELINK_GATEWAY_PORT
+            int "Gateway port"
+            range 1 65535
+            default 8080
+            depends on LINELINK_GATEWAY_ENABLE
+
+        config LINELINK_GATEWAY_TLS_PROFILE
+            int "Modem TLS profile (0 = plain HTTP)"
+            range 0 6
+            default 0
+            depends on LINELINK_GATEWAY_ENABLE
+            help
+                To use HTTPS, provision a TLS profile in the modem
+                (WalterModem::tlsConfigProfile) and enter its id here. With
+                plain HTTP the device token travels unencrypted.
+
+        config LINELINK_DEVICE_ID
+            string "Device id"
+            default "sign-01"
+            depends on LINELINK_GATEWAY_ENABLE
+            help
+                Unique name of this sign: 1 to 32 letters, digits, '-' or '_'.
+
+        config LINELINK_DEVICE_TOKEN
+            string "Device token"
+            default ""
+            depends on LINELINK_GATEWAY_ENABLE
+            help
+                Secret of this sign. Print it on the gateway with
+                `python3 gateway.py token <device id>`; each device id has its
+                own token.
+
+    endmenu
+
+    menu "Battery charger (LTC4015)"
+
+        config LINELINK_CHARGER_ENABLE
+            bool "Manage the LTC4015 charger on the walter-link board"
+            default y
+            help
+                On every wake-up the sign re-applies the charge settings (the
+                chip forgets them when it loses power and then defaults to its
+                maximum current), reads battery and input measurements and
+                suspends the charger when a safety limit is exceeded.
+                Requires the Li-ion PROGRAMMABLE jumpers (CHEM1 = L, CHEM0 = L).
+
+        config LINELINK_CHARGER_PIN_BUS_POWER
+            int "I2C bus power GPIO (LTC4015 DVCC and pull-ups)"
+            range 0 21
+            default 1
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_PIN_SDA
+            int "I2C SDA GPIO"
+            default 2
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_PIN_SCL
+            int "I2C SCL GPIO"
+            default 42
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_MAX_MA
+            int "Highest charge current that can be set (mA)"
+            range 250 2500
+            default 2500
+            depends on LINELINK_CHARGER_ENABLE
+            help
+                Ceiling for the remote "Charge current" setting. Set it to
+                what the cell allows, typically 0.5C.
+
+        config LINELINK_CHARGER_RSNSB_UOHM
+            int "Battery current sense resistor RSNSB (micro-ohm)"
+            range 1000 100000
+            default 4000
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_RSNSI_UOHM
+            int "Input current sense resistor RSNSI (micro-ohm)"
+            range 1000 100000
+            default 3000
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_NTC_BIAS_OHM
+            int "Resistor from NTCBIAS to the thermistor (ohm)"
+            range 100 1000000
+            default 10000
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_NTC_R25_OHM
+            int "Thermistor resistance at 25 C (ohm)"
+            range 100 1000000
+            default 10000
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_NTC_BETA
+            int "Thermistor B value"
+            range 1000 10000
+            default 3435
+            depends on LINELINK_CHARGER_ENABLE
+
+        config LINELINK_CHARGER_BUS_OFF_IN_SLEEP
+            bool "Switch the I2C bus power off while sleeping"
+            default n
+            depends on LINELINK_CHARGER_ENABLE
+            help
+                Off by default: the bus power pin is held high through sleep,
+                as in the bring-up sketch. Only enable this after checking on
+                the bench that the charger keeps its settings without DVCC
+                (the "settings re-applied" count on the dashboard must not
+                rise on every wake-up). If the settings were lost during
+                sleep the chip would charge at its 8 A default.
+
+        config LINELINK_CHARGER_ALLOW_FIXED_CHEM
+            bool "BENCH ONLY: allow charging with the fixed Li-ion 4.2 V jumpers"
+            default n
+            depends on LINELINK_CHARGER_ENABLE
+            help
+                With the fixed-chemistry jumpers the chip ignores the charge
+                current setting and aims for its maximum. Only safe on a
+                current-limited bench supply. Never enable this for a sign
+                with a solar panel or an unlimited supply. When off, the
+                charger is held suspended until the jumpers are changed.
+
+    endmenu
+
+endmenu

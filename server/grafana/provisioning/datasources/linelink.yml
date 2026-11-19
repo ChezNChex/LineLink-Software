@@ -1,0 +1,11 @@
+apiVersion: 1
+
+datasources:
+  - name: LineLink
+    type: frser-sqlite-datasource
+    uid: linelink-sqlite
+    access: proxy
+    isDefault: true
+    editable: false
+    jsonData:
+      path: /data/linelink.db

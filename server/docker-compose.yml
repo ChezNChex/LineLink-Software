@@ -1,0 +1,49 @@
+# LineLink monitoring and remote management stack.
+#   cp .env.example .env   (and set the three secrets)
+#   docker compose up -d --build
+# Grafana: http://localhost:3000   Gateway: http://localhost:8080
+services:
+  gateway:
+    build: ./gateway
+    restart: unless-stopped
+    environment:
+      LINELINK_DEVICE_TOKEN: ${LINELINK_DEVICE_TOKEN:?set LINELINK_DEVICE_TOKEN in .env}
+      LINELINK_ADMIN_TOKEN: ${LINELINK_ADMIN_TOKEN:?set LINELINK_ADMIN_TOKEN in .env}
+      LINELINK_FRAME_ANCESTORS: ${GRAFANA_URL:-http://localhost:3000}
+      LINELINK_RETENTION_DAYS: ${LINELINK_RETENTION_DAYS:-90}
+      LINELINK_MAX_DEVICES: ${LINELINK_MAX_DEVICES:-200}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - linelink-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: frser-sqlite-datasource
+      # Lets the dashboard embed the gateway's control page in a text panel.
+      GF_PANELS_DISABLE_SANITIZE_HTML: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/linelink.json
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - linelink-data:/data
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+volumes:
+  linelink-data:
+  grafana-data:

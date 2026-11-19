@@ -1,386 +1,607 @@
 #include "modemSetup.h"
-#include <string>
+
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <vector>
 #include <ctime>
+#include <sys/time.h>
 
-static constexpr const char* INITIALIZE = "Initialization";
-static constexpr const char* PROCESS = "Process";
-static constexpr const char* RESULT = "Result";
-static constexpr const char* TAG = "ERROR";
-static constexpr const char* CLOCK = "CLOCK";
+#include <WalterModem.h>
+#include <driver/gpio.h>
+#include <driver/uart.h>
+#include <esp_attr.h>
+#include <esp_log.h>
+#include <esp_rom_sys.h>
+#include <esp_sleep.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <sdkconfig.h>
 
-static volatile bool http_response_received = false;
-static volatile bool http_request_failed = false;
+#include "departureParser.h"
 
-WalterModem modem;
-WalterModemRsp rsp = {};
-static char in_buf[MAX_BUFFER_SIZE];
+static constexpr const char* TAG = "modem";
 
+/** Any time before 2024-01-01 means the clock was never set. */
+static constexpr time_t MIN_VALID_EPOCH = 1704067200;
 
-bool lteConnected()
+static constexpr EventBits_t EVT_DONE = (1 << 0);
+static constexpr EventBits_t EVT_FAIL = (1 << 1);
+static constexpr EventBits_t EVT_ALL = EVT_DONE | EVT_FAIL;
+
+static constexpr int NO_REQUEST = -1;
+
+/** Longest wait for a response body that is already being read from the modem. */
+static constexpr uint32_t RECEIVE_GRACE_MS = 35000; /* Just above the library's command timeout. */
+
+/* Defined by the modem library's Kconfig; 45 is the Walter board's pin. */
+#ifndef CONFIG_WALTER_MODEM_PIN_RESET
+#define CONFIG_WALTER_MODEM_PIN_RESET 45
+#endif
+
+static WalterModem modem;
+
+/**
+ * Response struct for blocking commands. Static because the union inside is
+ * large; only the main task uses it.
+ */
+static WalterModemRsp s_rsp = {};
+
+static char s_rxBuf[MAX_BUFFER_SIZE];
+
+/** State of the single in-flight HTTP request, guarded by s_rxLock. */
+static struct {
+    int profile = NO_REQUEST;
+    int status = 0;
+    size_t len = 0;
+} s_req;
+
+static SemaphoreHandle_t s_rxLock = nullptr;
+static EventGroupHandle_t s_events = nullptr;
+static bool s_gatewayReady = false;
+
+/** Set when a response could not be read out of the modem, see modemNeedsReset(). */
+static volatile bool s_needsReset = false;
+
+/** Survives deep sleep: the network only reports PSM timers when they change. */
+static RTC_DATA_ATTR int8_t s_psmGranted = -1;
+
+static uint32_t elapsedMsSince(int64_t startUs)
 {
-  WalterModemNetworkRegState regState = modem.getNetworkRegState();
-  return (regState == WALTER_MODEM_NETWORK_REG_REGISTERED_HOME ||
-          regState == WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING);
+    return static_cast<uint32_t>((esp_timer_get_time() - startUs) / 1000);
 }
 
-bool waitForNetwork(int timeout_sec = 300)
+static bool waitForNetwork(int timeoutSec)
 {
-  ESP_LOGI(PROCESS, "Connecting to the network...");
-  int time = 0;
-  while(!lteConnected()) {
-    printf(".");
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    time++;
-    if(time > timeout_sec)
-      return false;
-  }
-  printf("\r\n");
-  ESP_LOGI(RESULT, "Connected to the network");
-  return true;
-}
-
-bool lteDisconnect()
-{
-  /* Set the operational state to minimum */
-  if(modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM)) {
-    ESP_LOGI(RESULT, "Successfully set operational state to MINIMUM");
-  } else {
-    ESP_LOGE(TAG, "Could not set operational state to MINIMUM");
-    return false;
-  }
-
-  /* Wait for the network to become available */
-  WalterModemNetworkRegState regState = modem.getNetworkRegState();
-  while(regState != WALTER_MODEM_NETWORK_REG_NOT_SEARCHING) {
-    vTaskDelay(pdMS_TO_TICKS(100));
-    regState = modem.getNetworkRegState();
-  }
-
-  ESP_LOGI(TAG, "Disconnected from the network");
-  return true;
-}
-
-bool lteConnect()
-{
-  /* Set the operational state to NO RF */
-  if(modem.setOpState(WALTER_MODEM_OPSTATE_NO_RF)) {
-    ESP_LOGI(TAG, "Successfully set operational state to NO RF");
-  } else {
-    ESP_LOGE(TAG, "Could not set operational state to NO RF");
-    return false;
-  }
-
-  /* Create PDP context */
-  if(modem.definePDPContext()) {
-    ESP_LOGI(TAG, "Created PDP context");
-  } else {
-    ESP_LOGE(TAG, "Could not create PDP context");
-    return false;
-  }
-
-  /* Set the operational state to full */
-  if(modem.setOpState(WALTER_MODEM_OPSTATE_FULL)) {
-    ESP_LOGI(TAG, "Successfully set operational state to FULL");
-  } else {
-    ESP_LOGE(TAG, "Could not set operational state to FULL");
-    return false;
-  }
-
-  /* Set the network operator selection to automatic */
-  if(modem.setNetworkSelectionMode(WALTER_MODEM_NETWORK_SEL_MODE_AUTOMATIC)) {
-    ESP_LOGI(TAG, "Network selection mode was set to automatic");
-  } else {
-    ESP_LOGE(TAG, "Could not set the network selection mode to automatic");
-    return false;
-  }
-
-  return waitForNetwork();
-}
-
-static void myNetworkEventHandler(WMNetworkEventType event, const WMNetworkEventData* data,
-                                  void* args)
-{
-  if(event == WALTER_MODEM_NETWORK_EVENT_REG_STATE_CHANGE) {
-    switch(data->cereg.state) {
-    case WALTER_MODEM_NETWORK_REG_REGISTERED_HOME:
-      ESP_LOGI(RESULT, "Network registration: Registered (home)");
-      break;
-
-    case WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING:
-      ESP_LOGI(RESULT, "Network registration: Registered (roaming)");
-      break;
-
-    case WALTER_MODEM_NETWORK_REG_NOT_SEARCHING:
-      ESP_LOGI(RESULT, "Network registration: Not searching");
-      break;
-
-    case WALTER_MODEM_NETWORK_REG_SEARCHING:
-      ESP_LOGI(RESULT, "Network registration: Searching");
-      break;
-
-    case WALTER_MODEM_NETWORK_REG_DENIED:
-      ESP_LOGI(TAG, "Network registration: Denied");
-      break;
-
-    case WALTER_MODEM_NETWORK_REG_UNKNOWN:
-      ESP_LOGI(TAG, "Network registration: Unknown");
-      break;
-
-    default:
-      break;
-    }
-  }
-}
-
-static void myHTTPEventHandler(WMHTTPEventType event, const WMHTTPEventData* data, void* args)
-{
-  switch(event) {
-  case WALTER_MODEM_HTTP_EVENT_CONNECTED:
-    if(data->rc != 0) {
-      ESP_LOGI(TAG, "HTTP: Connection (profile %d) could not be established. (CURL: %d)",
-               data->profile_id, data->rc);
-      http_request_failed = true;
-    } else {
-      ESP_LOGI(RESULT, "HTTP: Connected successfully (profile %d)", data->profile_id);
-    }
-    break;
-
-  case WALTER_MODEM_HTTP_EVENT_DISCONNECTED:
-    ESP_LOGI(TAG, "HTTP: Disconnected successfully (profile %d)", data->profile_id);
-    break;
-
-  case WALTER_MODEM_HTTP_EVENT_CONNECTION_CLOSED:
-    ESP_LOGI(TAG, "HTTP: Connection (profile %d) was interrupted (CURL: %d)", data->profile_id,
-             data->rc);
-    break;
-
-  case WALTER_MODEM_HTTP_EVENT_RING:
-    ESP_LOGI(RESULT,
-             "HTTP: Message received on profile %d. (status: %d | content-type: %s | size: %u)",
-             data->profile_id, data->status, data->content_type, data->data_len);
-
-    /* Keep room for the terminator, the message is printed as a string */
-    if(data->data_len >= sizeof(in_buf)) {
-      ESP_LOGI(TAG, "Could not receive HTTP message for profile %d (%u bytes do not fit)",
-               data->profile_id, data->data_len);
-      http_request_failed = true;
-      break;
-    }
-
-    /* Receive the HTTP message from the modem buffer, exactly the size reported by the ring */
-    memset(in_buf, 0, sizeof(in_buf));
-    if(modem.httpReceive(data->profile_id, reinterpret_cast<uint8_t *>(in_buf), data->data_len)) {
-      in_buf[data->data_len] = '\0';
-      http_response_received = true;
-      ESP_LOGI(RESULT, "Received message for profile %d (%u bytes): %s", data->profile_id,
-               data->data_len, in_buf);
-      
-    } else {
-      ESP_LOGI(TAG, "Could not receive HTTP message for profile %d", data->profile_id);
-      http_request_failed = true;
-    }
-    break;
-  }
-}
-
-bool httpGet(const char* path)
-{
-  char ctBuf[64] = { 0 };
-
-  http_response_received = false;
-  http_request_failed = false;
-
-  ESP_LOGI(PROCESS, "Sending HTTP GET to %s%s", HTTP_HOST, path);
-  if(!modem.httpQuery(MODEM_HTTP_PROFILE, path, WALTER_MODEM_HTTP_QUERY_CMD_GET, ctBuf,
-                      sizeof(ctBuf))) {
-    ESP_LOGE(TAG, "HTTP GET query failed");
-    return false;
-  }
-  ESP_LOGI(RESULT, "HTTP GET successfully sent");
-  //return true;
-  const int timeout_ms = 30000;
-  const int poll_ms = 100;
-  for (int elapsed = 0; elapsed < timeout_ms; elapsed += poll_ms) {
-        if (http_response_received) {
+    ESP_LOGI(TAG, "Connecting to the network...");
+    int denied = 0;
+    for (int waited = 0; waited < timeoutSec; ++waited) {
+        WalterModemNetworkRegState state = modem.getNetworkRegState();
+        if (state == WALTER_MODEM_NETWORK_REG_REGISTERED_HOME ||
+            state == WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING) {
+            ESP_LOGI(TAG, "Connected to the network after %d s", waited);
             return true;
         }
-        if (http_request_failed) {
+        /* A network that keeps refusing the SIM will not change its mind in
+         * the next minutes, stop burning power on it. */
+        denied = (state == WALTER_MODEM_NETWORK_REG_DENIED) ? denied + 1 : 0;
+        if (denied >= 20) {
+            ESP_LOGE(TAG, "Registration denied by the network");
             return false;
         }
-
-        vTaskDelay(pdMS_TO_TICKS(poll_ms));
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
-
-    ESP_LOGE(TAG, "Timed out waiting for HTTP response");
-
+    ESP_LOGE(TAG, "Not registered after %d s", timeoutSec);
     return false;
 }
 
-bool httpPost(const char* path, const uint8_t* body, size_t bodyLen,
-              const char* mimeType = "application/json")
+static bool lteConnect()
 {
-  char ctBuf[32] = { 0 };
-
-  ESP_LOGI(TAG, "Sending HTTP POST to %s%s (content-type: %s | size: %d)", HTTP_HOST, path,
-           mimeType, (int) bodyLen);
-  if(!modem.httpSend(MODEM_HTTP_PROFILE, path, (uint8_t*) body, (uint16_t) bodyLen,
-                     WALTER_MODEM_HTTP_SEND_CMD_POST, WALTER_MODEM_HTTP_POST_PARAM_JSON, ctBuf,
-                     sizeof(ctBuf))) {
-    ESP_LOGE(TAG, "HTTP POST failed");
-    return false;
-  }
-  ESP_LOGI(TAG, "HTTP POST successfully sent");
-  return true;
-}
-
-void parseData(std::string data, busArray& array) {
-  
-  setenv("TZ", "CST6CDT", 1);
-  tzset();
-  time_t now;
-  time(&now);
-  struct tm * timeinfo;
-  timeinfo = localtime(&now);
-  char currHour[64];
-  strftime(currHour, sizeof(currHour), "%H", timeinfo);
-  char currMin[64];
-  strftime(currMin, sizeof(currMin), "%M", timeinfo);
-  std::string hou = currHour;
-  std::string min = currMin;
-  int current = (stoi(hou) * 60) + stoi(min);
-
-  int count = 0;
-  size_t pos = 0;
-  size_t start = -1;
-  size_t end = -1;
-
-  std::string route;
-  std::string eta;
-
-  array.clear();
-  while (pos != -1) {
-    // Find all Route cells
-    pos = data.find("<div class=\"route-abbr", pos);
-    if (pos == -1) break;
-
-    // Extract the route
-    start = data.find(">", pos) + 8;
-    end = data.find("<", start) - 6;
-    route = data.substr(start, end - start);
-
-    // Find all EDT cells
-    pos = data.find("<div class=\"edt-cell", pos);
-    if (pos == -1) break;
-
-    // Extract the time
-    start = data.find(">", pos) + 3;
-    end = data.find("M", start) + 1;
-    if (end == -1 || end - start >= 12) break;
-    eta = data.substr(start, end - start);
- 
-    
-    int hours = 0;
-    int minutes = 0;
-    std::string M = eta.substr(eta.size() - 2, 1);
-    if (M == "P") {
-    hours += 12;
-    }
-    size_t ptr = eta.find(":");
-    if (ptr == -1) break;
-    hours += stoi(eta.substr(0, ptr));
-    minutes = stoi(eta.substr(ptr + 1, 2)) + (hours * 60);
-    ESP_LOGI(PROCESS, "Route: %s, ETA: %d Minutes Away", route.c_str(), (minutes - current));
-    if ((minutes - current) >= 0){
-      array.setEntry(route, (minutes - current));
-    }
-    pos = end;
-    count++;
-  }
-}
-
-static void clockCallback(const WalterModemRsp* rsp, void* args)
-{
-    if (rsp->result != WALTER_MODEM_STATE_OK) {
-        ESP_LOGE(CLOCK, "Failed to get modem clock");
-        return;
-    }
-
-    if (rsp->type != WALTER_MODEM_RSP_DATA_TYPE_CLOCK) {
-        ESP_LOGE(CLOCK, "Unexpected response type");
-        return;
-    }
-
-    const WalterModemClockInfo& clock = rsp->data.clock;
-
-    // Update ESP32 system clock.
-    timeval tv{};
-    tv.tv_sec = static_cast<time_t>(clock.epochTime);
-    tv.tv_usec = 0;
-
-    if (settimeofday(&tv, nullptr) != 0) {
-        ESP_LOGE(CLOCK, "Failed to set system clock");
-        return;
-    }
-
-    ESP_LOGI(CLOCK, "System clock synchronized!");
-    ESP_LOGI(CLOCK, "Epoch: %lld",
-             static_cast<long long>(clock.epochTime));
-
-    // Display UTC time.
-    time_t now = static_cast<time_t>(clock.epochTime);
-
-    struct tm utc;
-    gmtime_r(&now, &utc);
-
-    char buffer[32];
-    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &utc);
-
-    ESP_LOGI(CLOCK, "UTC: %s", buffer);
-}
-
-bool modemSetup(){
-    if (modem.begin(UART_NUM_1)) {
-        ESP_LOGI(RESULT, "Modem initiated.");
+    /* Power saving has to be requested before attaching, the network answers
+     * with the timers it grants in the registration result. Not fatal: the
+     * sign still works without, it only uses more power. */
+#if CONFIG_LINELINK_PSM_ENABLE
+    if (modem.configPSM(WALTER_MODEM_PSM_ENABLE, CONFIG_LINELINK_PSM_TAU,
+                        CONFIG_LINELINK_PSM_ACTIVE)) {
+        ESP_LOGI(TAG, "Requested PSM (TAU %s, active %s)", CONFIG_LINELINK_PSM_TAU,
+                 CONFIG_LINELINK_PSM_ACTIVE);
     } else {
-        ESP_LOGI(TAG, "Error: Modem initiation failed.");
+        ESP_LOGW(TAG, "Could not request PSM");
+    }
+#else
+    if (!modem.configPSM(WALTER_MODEM_PSM_DISABLE)) {
+        ESP_LOGW(TAG, "Could not disable PSM");
+    }
+#endif
+
+#if CONFIG_LINELINK_EDRX_ENABLE
+    if (modem.configEDRX(WALTER_MODEM_EDRX_ENABLE_WITH_RESULT, CONFIG_LINELINK_EDRX_VALUE,
+                         CONFIG_LINELINK_EDRX_PTW)) {
+        ESP_LOGI(TAG, "Requested eDRX (%s, PTW %s)", CONFIG_LINELINK_EDRX_VALUE,
+                 CONFIG_LINELINK_EDRX_PTW);
+    } else {
+        ESP_LOGW(TAG, "Could not request eDRX");
+    }
+#endif
+
+    if (!modem.setOpState(WALTER_MODEM_OPSTATE_NO_RF)) {
+        ESP_LOGE(TAG, "Could not set operational state to NO RF");
         return false;
     }
 
-    /* Set the network event handler (optional) */
-    modem.setNetworkEventHandler(myNetworkEventHandler, NULL);
+    if (!modem.definePDPContext()) {
+        ESP_LOGE(TAG, "Could not create PDP context");
+        return false;
+    }
 
-    /* Set the HTTP event handler */
-    modem.setHTTPEventHandler(myHTTPEventHandler, NULL);
+    if (!modem.setOpState(WALTER_MODEM_OPSTATE_FULL)) {
+        ESP_LOGE(TAG, "Could not set operational state to FULL");
+        return false;
+    }
 
-    if(modem.httpConfigProfile(MODEM_HTTP_PROFILE, HTTP_HOST, HTTP_PORT)) {
-    ESP_LOGI(RESULT, "Successfully configured the HTTP profile");
+    if (!modem.setNetworkSelectionMode(WALTER_MODEM_NETWORK_SEL_MODE_AUTOMATIC)) {
+        ESP_LOGE(TAG, "Could not set the network selection mode to automatic");
+        return false;
+    }
+
+    return waitForNetwork(CONFIG_LINELINK_NETWORK_TIMEOUT_S);
+}
+
+static void networkEventHandler(WMNetworkEventType event, const WMNetworkEventData* data,
+                                void* args)
+{
+    if (event != WALTER_MODEM_NETWORK_EVENT_REG_STATE_CHANGE) {
+        return;
+    }
+
+    switch (data->cereg.state) {
+    case WALTER_MODEM_NETWORK_REG_REGISTERED_HOME:
+        ESP_LOGI(TAG, "Network registration: registered (home)");
+        break;
+    case WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING:
+        ESP_LOGI(TAG, "Network registration: registered (roaming)");
+        break;
+    case WALTER_MODEM_NETWORK_REG_NOT_SEARCHING:
+        ESP_LOGI(TAG, "Network registration: not searching");
+        break;
+    case WALTER_MODEM_NETWORK_REG_SEARCHING:
+        ESP_LOGI(TAG, "Network registration: searching");
+        break;
+    case WALTER_MODEM_NETWORK_REG_DENIED:
+        ESP_LOGW(TAG, "Network registration: denied");
+        break;
+    case WALTER_MODEM_NETWORK_REG_UNKNOWN:
+        ESP_LOGW(TAG, "Network registration: unknown");
+        break;
+    default:
+        break;
+    }
+
+    bool registered = data->cereg.state == WALTER_MODEM_NETWORK_REG_REGISTERED_HOME ||
+                      data->cereg.state == WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING;
+    if (registered) {
+        /* An active time starting with "111" means the timer is deactivated. */
+        bool granted = data->cereg.hasPsmInfo && data->cereg.activeTime[0] != '\0' &&
+                       strncmp(data->cereg.activeTime, "111", 3) != 0;
+        s_psmGranted = granted ? 1 : 0;
+        if (granted) {
+            ESP_LOGI(TAG, "PSM granted (active %s, TAU %s)", data->cereg.activeTime,
+                     data->cereg.periodicTau);
+        } else {
+            ESP_LOGW(TAG, "PSM not granted by the network");
+        }
+    }
+}
+
+/**
+ * Read a response nobody wants out of the modem so it cannot be mistaken for
+ * the answer to a later request.
+ *
+ * The library reads exactly the number of bytes it is told to; a buffer of
+ * any other size leaves body bytes in the AT stream. If the body cannot be
+ * read in full the modem has to be reset before it is used again.
+ */
+static void drainResponse(int profile, size_t len)
+{
+    if (len == 0) {
+        return;
+    }
+    uint8_t* scratch = static_cast<uint8_t*>(malloc(len));
+    if (scratch == nullptr) {
+        ESP_LOGE(TAG, "HTTP: cannot discard %u byte response, modem needs a reset",
+                 (unsigned) len);
+        s_needsReset = true;
+        return;
+    }
+    if (!modem.httpReceive(profile, scratch, len)) {
+        ESP_LOGE(TAG, "HTTP: discarding the response failed, modem needs a reset");
+        s_needsReset = true;
+    }
+    free(scratch);
+}
+
+/**
+ * Runs on the modem library's event task. Receiving the body here mirrors the
+ * library's HTTP example; s_rxLock keeps the buffer consistent with the main
+ * task.
+ */
+static void httpEventHandler(WMHTTPEventType event, const WMHTTPEventData* data, void* args)
+{
+    switch (event) {
+    case WALTER_MODEM_HTTP_EVENT_CONNECTED:
+        if (data->rc != 0) {
+            ESP_LOGW(TAG, "HTTP: connection (profile %d) could not be established (CURL: %d)",
+                     data->profile_id, data->rc);
+            xSemaphoreTake(s_rxLock, portMAX_DELAY);
+            if (s_req.profile == data->profile_id) {
+                xEventGroupSetBits(s_events, EVT_FAIL);
+            }
+            xSemaphoreGive(s_rxLock);
+        }
+        break;
+
+    case WALTER_MODEM_HTTP_EVENT_DISCONNECTED:
+        break;
+
+    case WALTER_MODEM_HTTP_EVENT_CONNECTION_CLOSED:
+        ESP_LOGD(TAG, "HTTP: connection (profile %d) closed (CURL: %d)", data->profile_id,
+                 data->rc);
+        /* Not used to end a request: the notification of the previous
+         * request can arrive after the next one was sent. */
+        break;
+
+    case WALTER_MODEM_HTTP_EVENT_RING: {
+        ESP_LOGI(TAG, "HTTP: response on profile %d (status %d, %u bytes)", data->profile_id,
+                 data->status, data->data_len);
+
+        xSemaphoreTake(s_rxLock, portMAX_DELAY);
+
+        if (s_req.profile != data->profile_id) {
+            /* Late answer to a request that already timed out. Read it into a
+             * scratch buffer so it cannot be mistaken for the next response. */
+            ESP_LOGW(TAG, "HTTP: discarding unexpected response on profile %d",
+                     data->profile_id);
+            drainResponse(data->profile_id, data->data_len);
+            xSemaphoreGive(s_rxLock);
+            break;
+        }
+
+        bool ok = false;
+        size_t len = data->data_len;
+        if (len == 0) {
+            /* Seen when the server sends no Content-Length. */
+            ESP_LOGW(TAG, "HTTP: response without a body length");
+            s_rxBuf[0] = '\0';
+            ok = true;
+        } else if (len >= sizeof(s_rxBuf)) {
+            ESP_LOGE(TAG, "HTTP: response of %u bytes does not fit", (unsigned) len);
+            drainResponse(data->profile_id, len);
+        } else if (modem.httpReceive(data->profile_id, reinterpret_cast<uint8_t*>(s_rxBuf),
+                                     len)) {
+            s_rxBuf[len] = '\0';
+            ok = true;
+        } else {
+            ESP_LOGE(TAG, "HTTP: could not receive response on profile %d", data->profile_id);
+        }
+
+        if (ok) {
+            s_req.status = data->status;
+            s_req.len = len;
+        }
+        /* The request is finished either way, later rings are strays. */
+        s_req.profile = NO_REQUEST;
+        xEventGroupSetBits(s_events, ok ? EVT_DONE : EVT_FAIL);
+        xSemaphoreGive(s_rxLock);
+        break;
+    }
+    }
+}
+
+bool modemNeedsReset()
+{
+    return s_needsReset;
+}
+
+bool modemSetup(bool coldBoot)
+{
+    if (s_rxLock == nullptr) {
+        s_rxLock = xSemaphoreCreateMutex();
+    }
+    if (s_events == nullptr) {
+        s_events = xEventGroupCreate();
+    }
+    if (s_rxLock == nullptr || s_events == nullptr) {
+        ESP_LOGE(TAG, "Out of memory");
+        return false;
+    }
+
+    if (!modem.begin(UART_NUM_1)) {
+        ESP_LOGE(TAG, "Modem initialization failed");
+        return false;
+    }
+    ESP_LOGI(TAG, "Modem initialized");
+
+    modem.setNetworkEventHandler(networkEventHandler, NULL);
+    modem.setHTTPEventHandler(httpEventHandler, NULL);
+
+    /* The modem gives up before the firmware stops waiting, so a response can
+     * never arrive after its request was abandoned. */
+    const uint16_t maxTimeout = CONFIG_LINELINK_HTTP_TIMEOUT_S - 5;
+    const uint16_t connectTimeout = maxTimeout < 30 ? maxTimeout : 30;
+
+    if (!modem.httpConfigProfile(TRANSIT_HTTP_PROFILE, TRANSIT_HTTP_HOST, TRANSIT_HTTP_PORT, 0,
+                                 false, "", "", maxTimeout, connectTimeout)) {
+        ESP_LOGE(TAG, "Failed to configure the transit HTTP profile");
+        if (coldBoot) {
+            return false;
+        }
+        /* After a wake the modem still holds the profile from the last boot. */
+    }
+
+    s_gatewayReady = false;
+#if CONFIG_LINELINK_GATEWAY_ENABLE
+    if (strlen(CONFIG_LINELINK_GATEWAY_HOST) == 0 || strlen(CONFIG_LINELINK_DEVICE_TOKEN) == 0) {
+        ESP_LOGW(TAG, "Gateway host or device token not set, telemetry disabled");
+    } else if (modem.httpConfigProfile(GATEWAY_HTTP_PROFILE, CONFIG_LINELINK_GATEWAY_HOST,
+                                       CONFIG_LINELINK_GATEWAY_PORT,
+                                       CONFIG_LINELINK_GATEWAY_TLS_PROFILE, false, "", "",
+                                       maxTimeout, connectTimeout)) {
+        s_gatewayReady = true;
     } else {
-    ESP_LOGE(TAG, "Error: Failed to configure HTTP profile");
-    return false;
+        ESP_LOGW(TAG, "Failed to configure the gateway HTTP profile, telemetry disabled");
     }
+#endif
 
-    if(!lteConnected() && !lteConnect()) {
-      ESP_LOGE(TAG, "Failed to register to network");
-      return false;
-    }
-    static WalterModemRsp clockResponse;
-    modem.getClock(&clockResponse, clockCallback, nullptr);
     return true;
 }
 
-void getData(busArray& array) {
-    //if(!httpGet(HTTP_GET_ENDPOINT)) {
-    //  ESP_LOGE(TAG, "HTTP GET failed");
-    //}
-    const char jsonBody[] = "{\"stop\":{\"StopId\":411}}";
-    if(!httpPost(HTTP_POST_ENDPOINT, (const uint8_t*) jsonBody, strlen(jsonBody),
-                 "application/json")) {
-                  ESP_LOGE(TAG, "HTTP POST failed");
+bool modemGatewayReady()
+{
+    return s_gatewayReady;
+}
+
+bool modemEnsureNetwork(uint32_t* elapsedMs)
+{
+    int64_t start = esp_timer_get_time();
+    /* Right after waking from power saving the modem may briefly report that
+     * it is searching; give it a moment before paying for a full attach. With
+     * the radio off ("not searching") there is nothing to wait for. */
+    bool ok = false;
+    for (int i = 0; i < 5 && !ok; ++i) {
+        WalterModemNetworkRegState state = modem.getNetworkRegState();
+        ok = state == WALTER_MODEM_NETWORK_REG_REGISTERED_HOME ||
+             state == WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING;
+        if (ok || state == WALTER_MODEM_NETWORK_REG_NOT_SEARCHING ||
+            state == WALTER_MODEM_NETWORK_REG_DENIED) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    vTaskDelay(pdMS_TO_TICKS(10000));
-    std::string data ((char*)in_buf);
-    vTaskDelay(pdMS_TO_TICKS(3000));
-    parseData(data, array);
+    if (!ok) {
+        ok = lteConnect();
+    }
+    if (elapsedMs != nullptr) {
+        *elapsedMs = elapsedMsSince(start);
+    }
+    return ok;
+}
+
+bool systemTimeValid()
+{
+    return time(nullptr) >= MIN_VALID_EPOCH;
+}
+
+bool modemSyncClock(int attempts)
+{
+    for (int i = 0; i < attempts; ++i) {
+        s_rsp = {};
+        if (modem.getClock(&s_rsp) && s_rsp.type == WALTER_MODEM_RSP_DATA_TYPE_CLOCK &&
+            s_rsp.data.clock.epochTime >= MIN_VALID_EPOCH) {
+            timeval tv = {};
+            tv.tv_sec = static_cast<time_t>(s_rsp.data.clock.epochTime);
+            if (settimeofday(&tv, nullptr) == 0) {
+                return true;
+            }
+            ESP_LOGE(TAG, "Failed to set the system clock");
+            return false;
+        }
+        if (i + 1 < attempts) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    ESP_LOGW(TAG, "Modem has no valid network time");
+    return false;
+}
+
+bool modemHttpPost(int profile, const char* path, const char* body, size_t bodyLen,
+                   uint32_t timeoutMs, HttpResponse& response)
+{
+    response = HttpResponse {};
+
+    if (s_rxLock == nullptr || s_events == nullptr || bodyLen > UINT16_MAX || s_needsReset) {
+        return false;
+    }
+
+    xSemaphoreTake(s_rxLock, portMAX_DELAY);
+    xEventGroupClearBits(s_events, EVT_ALL);
+    s_req.profile = profile;
+    s_req.status = 0;
+    s_req.len = 0;
+    s_rxBuf[0] = '\0';
+    xSemaphoreGive(s_rxLock);
+
+    char contentType[32] = { 0 };
+    bool sent = modem.httpSend(profile, path,
+                               reinterpret_cast<uint8_t*>(const_cast<char*>(body)),
+                               static_cast<uint16_t>(bodyLen), WALTER_MODEM_HTTP_SEND_CMD_POST,
+                               WALTER_MODEM_HTTP_POST_PARAM_JSON, contentType,
+                               sizeof(contentType));
+
+    EventBits_t bits = 0;
+    if (!sent) {
+        ESP_LOGE(TAG, "HTTP POST to %s was not accepted by the modem", path);
+    } else {
+        bits = xEventGroupWaitBits(s_events, EVT_ALL, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeoutMs));
+        if ((bits & EVT_ALL) == 0) {
+            ESP_LOGE(TAG, "Timed out waiting for the HTTP response from %s", path);
+        }
+    }
+
+    /* Taking the lock waits for a receive that is in progress, after which
+     * the handler treats every further response as a stray. A receive that
+     * does not finish means the modem stopped answering. */
+    if (xSemaphoreTake(s_rxLock, pdMS_TO_TICKS(RECEIVE_GRACE_MS)) != pdTRUE) {
+        ESP_LOGE(TAG, "Modem is stuck receiving a response, it needs a reset");
+        s_needsReset = true;
+        return false;
+    }
+    s_req.profile = NO_REQUEST;
+    bits = xEventGroupGetBits(s_events);
+    bool ok = sent && (bits & EVT_DONE) != 0;
+    if (ok) {
+        response.status = s_req.status;
+        response.body = s_rxBuf;
+        response.len = s_req.len;
+    }
+    xSemaphoreGive(s_rxLock);
+
+    return ok;
+}
+
+bool fetchDepartures(const SignConfig& cfg, int nowMinuteOfDay, busArray& array,
+                     FetchResult& result)
+{
+    result = FetchResult {};
+    array.clear();
+
+    char body[48];
+    int bodyLen = snprintf(body, sizeof(body), "{\"stop\":{\"StopId\":%ld}}",
+                           static_cast<long>(cfg.stopId));
+    if (bodyLen <= 0 || bodyLen >= static_cast<int>(sizeof(body))) {
+        return false;
+    }
+
+    int64_t start = esp_timer_get_time();
+    HttpResponse response;
+    bool received = modemHttpPost(TRANSIT_HTTP_PROFILE, TRANSIT_HTTP_POST_ENDPOINT, body,
+                                  static_cast<size_t>(bodyLen),
+                                  CONFIG_LINELINK_HTTP_TIMEOUT_S * 1000, response);
+    result.ms = elapsedMsSince(start);
+    if (!received) {
+        return false;
+    }
+
+    result.httpStatus = response.status;
+    if (response.status != 200) {
+        ESP_LOGE(TAG, "Transit site answered HTTP %d", response.status);
+        return false;
+    }
+
+    std::string_view html(response.body, response.len);
+    if (!looksLikeStopPage(html)) {
+        ESP_LOGE(TAG, "Transit response (%u bytes) is not a stop page", (unsigned) response.len);
+        return false;
+    }
+    ESP_LOGD(TAG, "Transit response: %s", response.body);
+
+    ParseStats stats = parseDepartures(html, nowMinuteOfDay, array);
+    result.rows = stats.rows;
+    result.kept = stats.kept;
+    ESP_LOGI(TAG, "Stop %ld: %d rows, %d upcoming, %d departed, %d skipped, %d done, "
+                  "%d unreadable (%u ms)",
+             static_cast<long>(cfg.stopId), stats.rows, stats.kept, stats.departed, stats.skipped,
+             stats.done, stats.malformed, (unsigned) result.ms);
+    if (stats.rows > 0 && stats.malformed == stats.rows) {
+        /* Rows are there but none can be read: the page layout changed.
+         * Report a failure rather than an empty sign that looks healthy. */
+        ESP_LOGE(TAG, "No departure row could be parsed, the page layout may have changed");
+        array.clear();
+        return false;
+    }
+    if (stats.malformed > 0) {
+        ESP_LOGW(TAG, "%d of %d departure rows could not be parsed", stats.malformed, stats.rows);
+    }
+    result.ok = true;
+    return true;
+}
+
+void modemGetHealth(ModemHealth& health)
+{
+    health = ModemHealth {};
+    health.psmGranted = s_psmGranted;
+
+    s_rsp = {};
+    if (modem.getSignalQuality(&s_rsp) &&
+        s_rsp.type == WALTER_MODEM_RSP_DATA_TYPE_SIGNAL_QUALITY) {
+        int rsrp = s_rsp.data.signalQuality.rsrp;
+        int rsrq = s_rsp.data.signalQuality.rsrq;
+        /* The modem reports 255 for "not measurable", which the library
+         * converts to values above the physical range. */
+        if (rsrp <= -44 && rsrq <= -30) {
+            health.signalValid = true;
+            health.rsrpDbm = rsrp;
+            health.rsrqTenthDb = rsrq;
+        }
+    }
+
+    s_rsp = {};
+    if (modem.getVoltage(&s_rsp) && s_rsp.type == WALTER_MODEM_RSP_DATA_TYPE_VOLTAGE) {
+        health.supplyMv = s_rsp.data.voltage.voltage;
+    }
+}
+
+bool modemRadioOff()
+{
+    if (!modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM)) {
+        ESP_LOGW(TAG, "Could not switch the radio off");
+        return false;
+    }
+
+    /* Bounded wait for the modem to detach, it is not worth staying awake for. */
+    for (int i = 0; i < 20; ++i) {
+        if (modem.getNetworkRegState() == WALTER_MODEM_NETWORK_REG_NOT_SEARCHING) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGI(TAG, "Radio off");
+    return true;
+}
+
+void modemCloseConnections()
+{
+    /* Without this the modem keeps the TCP connections open until its
+     * inactivity timer runs out, which postpones its own sleep. Errors are
+     * expected when a connection is already closed. */
+    modem.httpClose(TRANSIT_HTTP_PROFILE);
+    if (s_gatewayReady) {
+        modem.httpClose(GATEWAY_HTTP_PROFILE);
+    }
+}
+
+void modemForceResetPin()
+{
+    /* Same sequence as the library's reset(), GPIO only. */
+    gpio_num_t pin = static_cast<gpio_num_t>(CONFIG_WALTER_MODEM_PIN_RESET);
+    gpio_hold_dis(pin);
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(pin, 0);
+    esp_rom_delay_us(10000);
+    gpio_set_level(pin, 1);
+    gpio_hold_en(pin);
+    /* Needed for the hold to last through deep sleep on this (non-RTC) pin;
+     * the library only does this in begin(). */
+    gpio_deep_sleep_hold_en();
+}
+
+void modemSleep(uint32_t seconds, bool deepSleep)
+{
+#if CONFIG_LINELINK_FAST_DEEP_SLEEP
+    if (deepSleep) {
+        esp_deep_sleep(static_cast<uint64_t>(seconds) * 1000000ULL);
+    }
+#endif
+    modem.sleep(seconds, !deepSleep);
 }
