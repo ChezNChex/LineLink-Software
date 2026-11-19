@@ -17,13 +17,20 @@ menu "LineLink"
 
         config LINELINK_DEEP_SLEEP
             bool "Deep sleep between polls"
+            default n if LINELINK_DISPLAY_ENABLE
             default y
             help
                 Deep sleep powers the ESP32 down completely between polls
                 (about 10 uA) and restarts the firmware on wake-up. Disable to
                 use light sleep (about 1 mA), which keeps RAM and GPIO state
-                alive. Use light sleep if the display has to be driven
-                continuously by the ESP32.
+                alive.
+
+                With the display, leave this off: in light sleep the board is
+                redrawn every minute so the countdown and the clock stay
+                right. With deep sleep the board is only drawn once per poll
+                (every 2 to 10 minutes), each time with a full black/white
+                clean refresh, and the times on it go stale in between.
+                Long off-hours sleeps always use deep sleep.
 
         config LINELINK_FAST_DEEP_SLEEP
             bool "Skip the modem library's 1 s delay before deep sleep"
@@ -100,6 +107,44 @@ menu "LineLink"
 
     endmenu
 
+    menu "Display"
+
+        config LINELINK_DISPLAY_ENABLE
+            bool "Drive the 11.98 inch e-paper display"
+            default y
+            help
+                Uses components/display (Pervasive panel on the walter-link
+                board, 3.3 V output on IO0, display PCB enable on IO10).
+                Needs PSRAM and the Arduino core, see sdkconfig.defaults.
+
+        config LINELINK_DISPLAY_OFF_BETWEEN_UPDATES
+            bool "Switch the display off between updates"
+            default y
+            depends on LINELINK_DISPLAY_ENABLE
+            help
+                After every redraw the display PCB is switched off with its
+                enable pin (IO10) and the 3.3 V output (IO0) with it; the
+                e-paper keeps its image. The next redraw powers it up again,
+                which takes a few tenths of a second.
+
+                Check on the bench that the fast refresh still looks clean
+                after such a power cycle. If it leaves ghosting, turn this
+                off: the panel then stays powered while the sign is awake or
+                in light sleep.
+
+        config LINELINK_DISPLAY_TEMP_FROM_BATTERY
+            bool "Use the battery thermistor as the panel temperature"
+            default y
+            depends on LINELINK_DISPLAY_ENABLE && LINELINK_CHARGER_ENABLE
+            help
+                The panel needs a slow refresh below 0 C and cannot refresh
+                below -15 C or above 60 C. The only temperature sensor on the
+                board is the battery thermistor read by the charger; it is
+                used as an approximation of the panel temperature. Without
+                it the display always uses the fast refresh.
+
+    endmenu
+
     menu "SD card logging"
 
         config LINELINK_LOG_BUFFER_BYTES
@@ -132,6 +177,7 @@ menu "LineLink"
         config LINELINK_SD_PIN_POWER
             int "SD power enable GPIO (-1 = card is always powered)"
             range -1 21
+            default -1 if LINELINK_DISPLAY_ENABLE
             default 0
             depends on LINELINK_SD_ENABLE
             help
@@ -140,9 +186,9 @@ menu "LineLink"
                 card is only powered while it is being written. Must be
                 GPIO 0 to 21: only those keep their level during deep sleep.
 
-                IO0 also powers the display. When the display code is merged
-                the two must share this pin: the log writer switches the
-                supply off after every write.
+                IO0 also powers the display. With the display enabled leave
+                this at -1: the main loop then switches IO0 for both, on while
+                the sign is awake or in light sleep, off in deep sleep.
 
         config LINELINK_SD_POWER_ACTIVE_LOW
             bool "SD power enable is active low"

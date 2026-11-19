@@ -1,6 +1,6 @@
 # LineLink version 3: what changed
 
-Date: 2026-11-18. Compared against commit `e7f08c1` ("Version 2"). Nothing is committed yet.
+Date: 2026-11-18. Compared against commit `e7f08c1` ("Version 2"). On branch `v3-integration`.
 
 ## Read this first: what has and has not been tested
 
@@ -21,6 +21,28 @@ ones) have not been re-reviewed, and neither has the battery charger support,
 which was added after the reviews. The final reviewer's verdict: go for a bench
 flash with a serial console and a current meter; not ready for unattended
 battery deployment until it has been built, run and measured.
+
+## Merge with the `time` and `display-support` branches
+
+Branch `v3-integration` merges `origin/time` (which already contains `display-support`) into version 3.
+
+| From `time` | What happened to it |
+| --- | --- |
+| `components/display`, the vendored Pervasive libraries, PSRAM settings, `SETUP.md`, dev container, `tools/` | Kept unchanged, apart from one sentence in the display README about the shared 3.3 V output. |
+| `main.cpp`, `modemSetup.*`, `busEntry.*` | Version 3's files kept. The branch's versions had the bugs listed in the review (time read once, memory corruption in `busArray::update()`, double sleep). Their behaviour is reimplemented: board after each fetch, countdown redraw every minute in light sleep, `CONNECTING` at boot, restart on a stuck panel. |
+| `components/SD_Card` | Removed. It truncated the log on every write and power-glitched the display. Version 3's SD log replaces it, on the same pins. |
+| Bytes-received counter (`receiveDataUsage`) | Not carried over. |
+
+New in the merge:
+
+- The 3.3 V output (IO0) is switched by the main loop for both the display and the SD card. The log is always written before the panel and the output are powered off.
+- The display is switched off with its enable pin (IO10), together with the 3.3 V output, after every redraw and before every sleep. Unverified: that the fast refresh stays clean after the panel has been power-cycled; there is a menuconfig switch to keep it powered instead.
+- Light sleep is the default while the display is enabled; off-hours and failure backoff still use deep sleep with the panel off. This raises the power estimate above considerably during service hours: the earlier 3 to 10 mA figure assumed deep sleep and no display.
+- The battery thermistor from the charger is passed to the display as the panel temperature.
+- A stuck panel restarts the sign at most three times in a row.
+- `sdkconfig.defaults`: single-core removed (the display task is pinned to core 1), PSRAM and a 1 ms tick added.
+
+Not verified: the merged firmware has not been compiled. `main.cpp` was type-checked against stand-in headers with the real `display.h`; `display.cpp` and the Pervasive libraries could not be checked here at all. Version 3 targets ESP-IDF 6.1 and walter-modem 1.6.0; whether `arduino-esp32 ^3.1.0` builds against that ESP-IDF version is unknown.
 
 ## Bugs found in the original code
 
@@ -129,7 +151,8 @@ From the final review, most likely first:
 
 ## Known limits
 
-- The display is still not implemented (`displayUpdate()` in `main/main.cpp`), as in the prototype.
+- The display flash effect (`flash`) is never used, and ETAs above 99 minutes show as `1+ HR`, as on the `time` branch.
+- The display runs the CPU at 80 MHz; redraws will be slower than the 1.8 s measured on the `time` branch.
 - The sign now really stops polling outside 04:00 to 23:00 and on Sundays. The prototype's time bugs meant it polled around the clock.
 - Without network time the sign does not fetch; the prototype carried on with wrong ETAs.
 - Bodies over 50 KB (and anything near 64 KB, a modem library limit) cannot be received; the busiest stop today is 46 KB.
@@ -139,4 +162,3 @@ From the final review, most likely first:
 - A mistyped stop id cannot be told from a stop with no service: the transit site answers both the same way.
 - A bus is dropped as "departed" by the sign's clock; a clock one minute fast drops a bus that is due now.
 - The modem's supply voltage reading is passed through as millivolts; the unit is unconfirmed.
-- With deep sleep the ESP32 is off between polls. A display that needs constant driving requires light sleep mode.

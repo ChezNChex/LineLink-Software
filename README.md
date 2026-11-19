@@ -15,7 +15,7 @@ Wichita Transit stop, shows them, and sleeps until the next poll.
 3. Bring up the modem; attach to the network only if it is not still registered.
 4. Set the clock from the network.
 5. If buses are running: POST to the transit site, parse the departures.
-6. Update the display (not implemented yet, see `displayUpdate()` in `main/main.cpp`).
+6. Update the e-paper display (`components/display`).
 7. Report to the gateway and apply any settings or command it returns.
 8. Write the log of this cycle to the SD card.
 9. Sleep. How long depends on how close the next bus is.
@@ -38,7 +38,7 @@ than 30 s.
 
 ## Building
 
-Requires ESP-IDF 6.1 and the `esp32s3` target.
+Requires ESP-IDF 6.1 and the `esp32s3` target. [SETUP.md](SETUP.md) covers the toolchain and known build problems.
 
 ```bash
 idf.py set-target esp32s3
@@ -63,10 +63,10 @@ in `menuconfig`.
 | Setting | Why |
 | --- | --- |
 | SD card logging: CLK / CMD / DAT0 pins | Defaults are GPIO 5 / 4 / 6 (SD-MMC, 1-bit), as on the walter-link board. |
-| SD power enable GPIO | Default IO0, active low: the Walter's 3.3 V output, switched on only while the log is written. Set -1 if the card is always powered. |
+| SD power enable GPIO | -1 with the display (the main loop switches IO0 for both). Without the display: IO0, active low, on only while the log is written. |
 | Battery charger: sense resistors, thermistor values, highest charge current | Defaults match the walter-link board (4 mOhm / 3 mOhm, 10 k B3435 thermistor, 2.5 A). **Check the thermistor values and set the ceiling to what your cell allows.** |
 | Gateway: enable, host, port, device id, device token | Needed for the Grafana dashboard and remote management. Off by default. |
-| Power: deep sleep | On by default. Turn off (light sleep) if the display must be driven continuously. |
+| Power: deep sleep | Off by default with the display (light sleep, board redrawn every minute). On by default without it. |
 | Power: PSM, eDRX | Requested by default; the network decides. The log and dashboard show whether PSM was granted. |
 | Power: skip the 1 s delay before deep sleep | Off by default. Saves about a second awake per poll; enable once the sign works on the bench. |
 | Time zone | US Central by default. |
@@ -99,9 +99,44 @@ Each cycle starts with a header line written at the end of that cycle:
 
 **Wiring and power:** an SD card that stays powered typically draws 0.1 to
 0.5 mA when idle, which is far more than the rest of the sign in deep sleep.
-By default the card's supply (IO0, the Walter's 3.3 V output, active low) is
-switched on only for the write. IO0 also powers the display on the `time`
-branch; when that code is merged the two have to share the pin.
+The card is powered from the Walter's 3.3 V output (IO0, active low), which
+also powers the display. With the display enabled the main loop switches it:
+on for a redraw and for the log write, off during every sleep. Without the
+display it is switched on only for the write.
+
+## Display
+
+The 11.98" e-paper panel is driven by `components/display` (see its README).
+What the main loop shows:
+
+| Situation | Screen |
+| --- | --- |
+| Power-on, restart | `CONNECTING` |
+| In service, fetch worked | Board: up to four buses, date and time |
+| Between fetches | The same board, counted down and redrawn every minute |
+| Fetch failed | The last board keeps counting down for up to 20 minutes, then `NO CONNECTION` |
+| No network, modem fault, no clock | `NO CONNECTION` |
+| Outside service hours | `NOT IN SERVICE` |
+
+- **Light sleep is the default with the display.** The ESP32 wakes for a
+  second or two every minute to redraw the board; the modem stays in power
+  saving and is only used at the poll intervals. This costs more than deep
+  sleep (the ESP32 draws around 1 mA asleep and each redraw takes about 2 s)
+  but the board would otherwise show stale times for up to 10 minutes.
+- **The panel is off whenever it is not being redrawn.** After each redraw
+  the display PCB is switched off with its enable pin (IO10) and the 3.3 V
+  output (IO0) with it; the next redraw powers it up again. If the fast
+  refresh ghosts after such a power cycle, turn off "Switch the display off
+  between updates" in menuconfig.
+- Off-hours and failure backoff use deep sleep with the panel powered off;
+  the message stays on the e-paper. The next wake-up starts with a full
+  black/white clean refresh.
+- The battery thermistor is used as the panel temperature (slow refresh
+  below 0 C, no refresh below -15 C or above 60 C). It is an approximation;
+  turn it off in menuconfig if it misbehaves.
+- A panel that hangs restarts the sign; after three hangs in a row the
+  display is left off until the sign is power-cycled.
+- The 3.3 V output (IO0) powers both the panel and the SD card.
 
 ## Battery charger
 
@@ -145,5 +180,7 @@ computer against a captured transit page. The second tests the gateway.
 | `components/internet/` | Modem, HTTP, telemetry client |
 | `components/storage/` | SD card log, configuration in NVS |
 | `components/power/` | LTC4015 battery charger |
+| `components/display/` | E-paper board and messages |
+| `components/PDLS_*`, `components/Pervasive_Wide_Large/` | Vendored Pervasive Displays libraries |
 | `server/` | Gateway, Grafana dashboard, Docker Compose stack |
 | `tests/host/` | Host unit tests |

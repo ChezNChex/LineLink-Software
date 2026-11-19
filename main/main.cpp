@@ -23,6 +23,14 @@
 #include "signConfig.h"
 #include "telemetry.h"
 
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+#include <driver/gpio.h>
+
+#include "display.h"
+#include "display_adapter.h"
+#include "esp32-hal.h" /* initArduino(): the display library needs the Arduino core */
+#endif
+
 static constexpr const char* TAG = "main";
 
 static constexpr uint32_t STATE_MAGIC = 0x4C4C4B34; /* "LLK4" */
@@ -73,6 +81,7 @@ struct PersistState {
     uint8_t chgMissing;        ///< The charger did not answer on the last wake-up.
     uint8_t chgSuspendFail;    ///< The charger did not confirm the suspend bit on the last wake-up.
     uint32_t chgResets;        ///< Times the charge settings had to be written again, since power-on.
+    uint8_t displayResets;     ///< Restarts in a row because the panel was stuck.
     char events[400];          ///< Notable events not yet delivered to the gateway.
 };
 
@@ -97,6 +106,12 @@ static bool s_failCounted = false;
 /** SD bookkeeping that must only be counted once per cycle. */
 static bool s_sdCounted = false;
 static uint32_t s_dropSeen = 0;
+
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+static void displayPinsOffAndHold();
+static void displayShutdown(const char* message);
+static void railOn();
+#endif
 
 static uint32_t cycleElapsedMs()
 {
@@ -166,6 +181,9 @@ static LocalTime localNow()
 /** Write the captured log to the SD card with a line saying when and why. */
 static void flushLogs(const char* what)
 {
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    railOn(); /* The SD card shares the display's supply, which may be off. */
+#endif
     char header[192];
     char stamp[32] = "no-clock";
     if (systemTimeValid()) {
@@ -238,6 +256,9 @@ static void cycleWatchdog(void* arg)
     addEvent("wdt");
     /* The modem cannot be asked to switch its radio off, so reset it. */
     modemForceResetPin();
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    displayPinsOffAndHold(); /* No time to finish a refresh; the next boot redraws. */
+#endif
     esp_deep_sleep(static_cast<uint64_t>(failureSleep()) * 1000000ULL);
 }
 
@@ -272,11 +293,223 @@ static void armWatchdog()
         s_state.coldRestartPending = 1;
     }
     flushLogs(reason);
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    displayShutdown("NO CONNECTION"); /* After the log: it switches the SD card's supply off. */
+#endif
     s_state.lastAwakeMs = cycleElapsedMs();
     esp_timer_stop(s_watchdog);
     sdLogCycleEnded();
     esp_deep_sleep(static_cast<uint64_t>(seconds) * 1000000ULL);
 }
+
+/* ---- Display ---------------------------------------------------------------
+ *
+ * The e-paper panel keeps its image without power. With light sleep the
+ * display task and its frame buffers stay alive, and the board is redrawn
+ * every minute so the countdown and the clock stay right between fetches.
+ * Before any deep sleep the panel is powered off; the next boot starts with
+ * a clean refresh because the frame buffers are gone.
+ */
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+
+/** Walter 3.3 V output, LOW = on. Powers the display and the SD card. */
+static constexpr gpio_num_t PIN_RAIL_3V3 = static_cast<gpio_num_t>(0);
+/** Display PCB enable, HIGH = on. */
+static constexpr gpio_num_t PIN_DISPLAY_PCB = static_cast<gpio_num_t>(10);
+
+/** A panel that hangs this often in a row is left alone until power-on. */
+static constexpr uint32_t DISPLAY_MAX_RESTARTS = 3;
+/** The board is resent every minute; without that it expires after this long. */
+static constexpr uint32_t BOARD_VALID_S = 180;
+/** A list this old is no longer shown when fetching keeps failing. */
+static constexpr long STALE_BOARD_MIN = 20;
+
+static bool s_displayOn = false;
+/** Whether this code has the 3.3 V output switched on (the display also switches it). */
+static bool s_railOn = false;
+/** The departures of the last successful fetch and the minute they were fetched in. */
+static busArray s_fetched;
+static long s_fetchedMinute = 0;
+static bool s_haveBoard = false;
+
+/** Switch the 3.3 V output on and give the SD card time to start. */
+static void railOn()
+{
+    if (s_railOn) {
+        return;
+    }
+    gpio_hold_dis(PIN_RAIL_3V3);
+    gpio_set_level(PIN_RAIL_3V3, 0);
+    gpio_set_direction(PIN_RAIL_3V3, GPIO_MODE_OUTPUT);
+    s_railOn = true;
+    vTaskDelay(pdMS_TO_TICKS(250));
+}
+
+/** Keep the panel and the 3.3 V output off through deep sleep. */
+static void displayPinsOffAndHold()
+{
+    s_railOn = false;
+    gpio_hold_dis(PIN_DISPLAY_PCB);
+    gpio_set_level(PIN_DISPLAY_PCB, 0);
+    gpio_set_direction(PIN_DISPLAY_PCB, GPIO_MODE_OUTPUT);
+    gpio_hold_en(PIN_DISPLAY_PCB);
+    gpio_hold_dis(PIN_RAIL_3V3);
+    gpio_set_level(PIN_RAIL_3V3, 1);
+    gpio_set_direction(PIN_RAIL_3V3, GPIO_MODE_OUTPUT);
+    gpio_hold_en(PIN_RAIL_3V3);
+}
+
+/** Restart when the panel hangs; the display cannot recover from that itself. */
+static void displayRestartIfStuck()
+{
+    if (!s_displayOn || displayIsHealthy()) {
+        return;
+    }
+    s_state.displayResets++;
+    ESP_LOGE(TAG, "Display panel is stuck (%u in a row), restarting",
+             static_cast<unsigned>(s_state.displayResets));
+    addEvent("display-stuck");
+    flushLogs("display stuck");
+    s_state.lastAwakeMs = cycleElapsedMs();
+    sdLogCycleEnded();
+    displayPinsOffAndHold();
+    esp_restart();
+}
+
+/** Wait for the panel to finish drawing; never sleep in the middle of a refresh. */
+static void displaySettle()
+{
+    if (!s_displayOn) {
+        return;
+    }
+    bool idle = displayWaitIdle(60000);
+    displayRestartIfStuck();
+    if (idle) {
+        s_state.displayResets = 0;
+    }
+}
+
+/**
+ * Called before every sleep: let the panel finish, then switch it off with
+ * its enable pin. The image stays; the next draw powers it up again.
+ */
+static void displayRest()
+{
+    displaySettle();
+#if CONFIG_LINELINK_DISPLAY_OFF_BETWEEN_UPDATES
+    if (s_displayOn) {
+        displayPowerOff(); /* Also switches the 3.3 V output off. */
+        s_railOn = false;
+    }
+#endif
+}
+
+static void displayStart(bool coldBoot)
+{
+    /* The 3.3 V output also feeds the SD card, so it goes on even when the
+     * panel is not used. */
+    gpio_hold_dis(PIN_DISPLAY_PCB);
+    railOn();
+
+    if (s_state.displayResets >= DISPLAY_MAX_RESTARTS) {
+        ESP_LOGE(TAG, "Display disabled after %u hangs in a row; power-cycle the sign to retry",
+                 static_cast<unsigned>(s_state.displayResets));
+        return;
+    }
+
+    initArduino();
+    if (!displayInit()) {
+        addEvent("display-init-fail");
+        return;
+    }
+    s_displayOn = true;
+
+#if CONFIG_LINELINK_DISPLAY_TEMP_FROM_BATTERY
+    if (s_chg.measValid && s_chg.battTempValid) {
+        displaySetTemperature(s_chg.battDeciC / 10);
+    }
+#endif
+    /* Both start with a clean refresh, which replaces whatever is on the
+     * panel: after a power-on or a deep sleep the frame buffers do not match
+     * the screen. */
+    if (coldBoot) {
+        displayMessage("CONNECTING");
+    } else {
+        displayBlank();
+    }
+}
+
+static void displayShowMessage(const char* text)
+{
+    s_haveBoard = false;
+    if (s_displayOn) {
+        displayMessage(text);
+    }
+}
+
+/** Draw the stored departures, counted down to the current minute. */
+static void displayDrawBoard()
+{
+    if (!s_displayOn || !s_haveBoard) {
+        return;
+    }
+    long elapsed = static_cast<long>(time(nullptr) / 60) - s_fetchedMinute;
+    busArray current;
+    for (int i = 0; i < s_fetched.size(); i++) {
+        long eta = s_fetched.getETA(i) - elapsed;
+        if (eta >= 0) {
+            current.setEntry(s_fetched.getRoute(i), static_cast<int>(eta));
+        }
+    }
+    DisplayBoard board;
+    if (!boardFromBuses(current, board)) {
+        return; /* The clock is not set. */
+    }
+    board.validForSec = BOARD_VALID_S;
+    displayBoard(board);
+}
+
+/** Message, wait for it to be drawn, power the panel off. For deep sleep. */
+static void displayShutdown(const char* message)
+{
+    if (s_displayOn) {
+        if (message != nullptr) {
+            displayShowMessage(message);
+        }
+        displayWaitIdle(60000);
+        if (displayIsHealthy()) {
+            displayPowerOff();
+        }
+        s_displayOn = false;
+    }
+    displayPinsOffAndHold();
+}
+
+/**
+ * Light sleep until the next fetch, waking at every minute boundary to count
+ * the board down. The modem stays in power saving throughout.
+ */
+static void lightSleepWithBoard(uint32_t seconds)
+{
+    int64_t endUs = esp_timer_get_time() + static_cast<int64_t>(seconds) * 1000000LL;
+    while (true) {
+        int64_t left = (endUs - esp_timer_get_time()) / 1000000LL;
+        if (left <= 0) {
+            return;
+        }
+        /* One second past the minute, so the new minute is certain. */
+        int64_t chunk = 61 - static_cast<int64_t>(time(nullptr) % 60);
+        bool last = chunk >= left;
+        modemSleep(static_cast<uint32_t>(last ? left : chunk), false);
+        if (last) {
+            return; /* The fetch that follows redraws the board. */
+        }
+        displayDrawBoard();
+        displayRest();
+    }
+}
+
+#endif /* CONFIG_LINELINK_DISPLAY_ENABLE */
 
 /**
  * Re-apply the charger settings, read the battery and run the safety checks.
@@ -315,6 +548,11 @@ static void serviceCharger()
     if (s_chg.settingsReapplied) {
         s_state.chgResets++;
     }
+#if CONFIG_LINELINK_DISPLAY_ENABLE && CONFIG_LINELINK_DISPLAY_TEMP_FROM_BATTERY
+    if (s_displayOn && s_chg.measValid && s_chg.battTempValid) {
+        displaySetTemperature(s_chg.battDeciC / 10);
+    }
+#endif
 #endif
 }
 
@@ -324,12 +562,31 @@ static void serviceCharger()
  * @param fresh false when the departures could not be fetched this cycle; the
  * list is empty then and the display should keep what it shows.
  */
-static void displayUpdate(const busArray& buses, bool inServiceNow, bool fresh)
+static void displayUpdate(const busArray& buses, bool clockValid, bool inServiceNow, bool fresh)
 {
-    //Implement Display
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    if (!clockValid) {
+        displayShowMessage("NO CONNECTION");
+    } else if (!inServiceNow) {
+        displayShowMessage("NOT IN SERVICE");
+    } else if (fresh) {
+        s_fetched = buses;
+        s_fetchedMinute = static_cast<long>(time(nullptr) / 60);
+        s_haveBoard = true;
+        displayDrawBoard();
+    } else if (s_haveBoard &&
+               static_cast<long>(time(nullptr) / 60) - s_fetchedMinute < STALE_BOARD_MIN) {
+        displayDrawBoard(); /* Keep counting the last list down for a while. */
+    } else {
+        displayShowMessage("NO CONNECTION");
+    }
+    displayRestartIfStuck();
+#else
     (void) buses;
+    (void) clockValid;
     (void) inServiceNow;
     (void) fresh;
+#endif
 }
 
 /** Execute a command sent by the gateway. */
@@ -345,6 +602,9 @@ static void handleCommand(const TelemetryReply& reply)
         flushLogs("reboot command");
         s_state.lastAwakeMs = cycleElapsedMs();
         sdLogCycleEnded();
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+        displayShutdown(nullptr);
+#endif
         esp_restart();
     } else if (strcmp(reply.command, "logs") == 0) {
         if (cycleElapsedMs() / 1000 + 120 > CONFIG_LINELINK_CYCLE_TIMEOUT_S) {
@@ -420,7 +680,7 @@ static SleepPlan runCycle(bool coldBoot, const char* resetReason)
     int nextEta = s_buses.getETA(0);
     std::string nextRoute = s_buses.size() > 0 ? s_buses.getRoute(0) : std::string();
 
-    displayUpdate(s_buses, service, !service || fetch.ok);
+    displayUpdate(s_buses, now.valid, service, !service || fetch.ok);
 
     bool cycleOk = now.valid && (!service || fetch.ok);
     if (cycleOk) {
@@ -557,6 +817,13 @@ static void sleepNow(const SleepPlan& plan)
         s_state.coldRestartPending = 1;
         deepSleep = true;
     }
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    /* Long sleeps (off-hours) need no countdown: power the panel off, its
+     * image stays. */
+    if (plan.radioOff) {
+        deepSleep = true;
+    }
+#endif
 
     ESP_LOGI(TAG, "Sleeping %lu s (%s%s)", static_cast<unsigned long>(plan.seconds), plan.reason,
              plan.radioOff ? ", radio off" : "");
@@ -585,7 +852,20 @@ static void sleepNow(const SleepPlan& plan)
     esp_timer_stop(s_watchdog);
     s_state.lastAwakeMs = cycleElapsedMs();
     sdLogCycleEnded();
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    if (deepSleep) {
+        displayShutdown(nullptr);
+        modemSleep(plan.seconds, true);
+    }
+    displayRest();
+    if (s_displayOn && s_haveBoard) {
+        lightSleepWithBoard(plan.seconds);
+    } else {
+        modemSleep(plan.seconds, false);
+    }
+#else
     modemSleep(plan.seconds, deepSleep);
+#endif
     /* Light sleep: a new cycle starts. */
     s_sdCounted = false;
     s_failCounted = false;
@@ -637,10 +917,19 @@ static void signTask(void* arg)
         if (s_state.abnormalResets >= 2) {
             s_state.coldRestartPending = 1;
             modemForceResetPin();
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+            displayPinsOffAndHold();
+#endif
             esp_deep_sleep(static_cast<uint64_t>(backoffSeconds(s_state.abnormalResets - 1)) *
                            1000000ULL);
         }
     }
+
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    /* The 3.3 V output feeds the SD card as well as the display: switch it on
+     * before anything touches the card. */
+    railOn();
+#endif
 
     sdLogInstall();
     /* Info from the first line on; the stored log level is applied below. */
@@ -684,6 +973,9 @@ static void signTask(void* arg)
     serviceCharger();
 
     //Display Initialization
+#if CONFIG_LINELINK_DISPLAY_ENABLE
+    displayStart(coldBoot);
+#endif
 
     //Modem Code
     if (!modemSetup(coldBoot)) {
