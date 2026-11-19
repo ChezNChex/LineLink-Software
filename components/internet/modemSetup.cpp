@@ -340,6 +340,11 @@ static void clockCallback(const WalterModemRsp* rsp, void* args)
     ESP_LOGI(CLOCK, "UTC: %s", buffer);
 }
 
+void syncTime(){
+    static WalterModemRsp clockResponse;
+    modem.getClock(&clockResponse, clockCallback, nullptr);
+}
+
 bool modemSetup(){
     if (modem.begin(UART_NUM_1)) {
         ESP_LOGI(RESULT, "Modem initiated.");
@@ -365,8 +370,7 @@ bool modemSetup(){
       ESP_LOGE(TAG, "Failed to register to network");
       return false;
     }
-    static WalterModemRsp clockResponse;
-    modem.getClock(&clockResponse, clockCallback, nullptr);
+    syncTime();
     return true;
 }
 

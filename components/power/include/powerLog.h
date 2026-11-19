@@ -1,0 +1,2 @@
+void powerSetup();
+void powerLog();
