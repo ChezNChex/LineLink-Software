@@ -6,6 +6,8 @@
 #include <sys/time.h>
 #include "esp_timer.h"
 #include "esp_sleep.h"
+#include <cstdarg>
+#include <cstdio>
 #include "arrivals.h"
 
 static constexpr const char* INITIALIZE = "Initialization";
@@ -23,6 +25,45 @@ WalterModem modem;
 WalterModemRsp rsp = {};
 static char in_buf[MAX_BUFFER_SIZE];
 size_t bytesUsed = 0;
+
+// --- Event notes ---------------------------------------------------------------
+// Short lines about what the modem did (registration, clock corrections, why a
+// fetch failed). They are collected here, because some come from the modem
+// library's own task, and main writes them to the SD card once a minute.
+static SemaphoreHandle_t eventLock = nullptr;
+static std::string eventText;
+static const size_t EVENT_TEXT_MAX = 1500;      // per collection; more than this is dropped
+
+static void noteEvent(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void noteEvent(const char* fmt, ...)
+{
+  if(eventLock == nullptr) {
+    return;
+  }
+  char line[120];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  xSemaphoreTake(eventLock, portMAX_DELAY);
+  if(eventText.size() + strlen(line) < EVENT_TEXT_MAX) {
+    eventText += line;
+    eventText += '\n';
+  }
+  xSemaphoreGive(eventLock);
+}
+
+bool modemTakeEvents(std::string& out)
+{
+  out.clear();
+  if(eventLock == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(eventLock, portMAX_DELAY);
+  out.swap(eventText);
+  xSemaphoreGive(eventLock);
+  return !out.empty();
+}
 
 bool lteConnected()
 {
@@ -112,26 +153,32 @@ static void myNetworkEventHandler(WMNetworkEventType event, const WMNetworkEvent
     switch(data->cereg.state) {
     case WALTER_MODEM_NETWORK_REG_REGISTERED_HOME:
       ESP_LOGI(RESULT, "Network registration: Registered (home)");
+      noteEvent("network: registered (home)");
       break;
 
     case WALTER_MODEM_NETWORK_REG_REGISTERED_ROAMING:
       ESP_LOGI(RESULT, "Network registration: Registered (roaming)");
+      noteEvent("network: registered (roaming)");
       break;
 
     case WALTER_MODEM_NETWORK_REG_NOT_SEARCHING:
       ESP_LOGI(RESULT, "Network registration: Not searching");
+      noteEvent("network: not searching");
       break;
 
     case WALTER_MODEM_NETWORK_REG_SEARCHING:
       ESP_LOGI(RESULT, "Network registration: Searching");
+      noteEvent("network: searching");
       break;
 
     case WALTER_MODEM_NETWORK_REG_DENIED:
       ESP_LOGI(TAG, "Network registration: Denied");
+      noteEvent("network: registration denied");
       break;
 
     case WALTER_MODEM_NETWORK_REG_UNKNOWN:
       ESP_LOGI(TAG, "Network registration: Unknown");
+      noteEvent("network: registration unknown");
       break;
 
     default:
@@ -147,6 +194,7 @@ static void myHTTPEventHandler(WMHTTPEventType event, const WMHTTPEventData* dat
     if(data->rc != 0) {
       ESP_LOGI(TAG, "HTTP: Connection (profile %d) could not be established. (CURL: %d)",
                data->profile_id, data->rc);
+      noteEvent("fetch: could not connect to the server (code %d)", data->rc);
       http_request_failed = true;
     } else {
       ESP_LOGI(RESULT, "HTTP: Connected successfully (profile %d)", data->profile_id);
@@ -173,6 +221,7 @@ static void myHTTPEventHandler(WMHTTPEventType event, const WMHTTPEventData* dat
     if(data->data_len >= sizeof(in_buf)) {
       ESP_LOGI(TAG, "Could not receive HTTP message for profile %d (%u bytes do not fit)",
                data->profile_id, data->data_len);
+      noteEvent("fetch: answer of %u bytes is too large", (unsigned) data->data_len);
       http_request_failed = true;
       break;
     }
@@ -187,6 +236,7 @@ static void myHTTPEventHandler(WMHTTPEventType event, const WMHTTPEventData* dat
       bytesUsed += data->data_len;
     } else {
       ESP_LOGI(TAG, "Could not receive HTTP message for profile %d", data->profile_id);
+      noteEvent("fetch: answer could not be read from the modem");
       http_request_failed = true;
     }
     break;
@@ -301,6 +351,7 @@ static void setSystemClock(int64_t epoch, bool atTick)
         char buffer[32];
         strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &utc);
         ESP_LOGI(CLOCK, "System clock set to %s UTC (step %lld ms)", buffer, (long long) stepMs);
+        noteEvent("clock: set to %s UTC (step %lld ms)", buffer, (long long) stepMs);
     }
 }
 
@@ -345,10 +396,12 @@ bool syncTime()
     }
     if (epoch < 0) {
         ESP_LOGE(CLOCK, "No network time from the modem after %d s", CLOCK_BOOT_TIMEOUT_S);
+        noteEvent("clock: no network time after %d s", CLOCK_BOOT_TIMEOUT_S);
         return false;
     }
     if (syncTimeAt(epoch + 1, CLOCK_BOOT_TICK_MS) != ClockSync::Reached) {
         ESP_LOGE(CLOCK, "Modem clock did not tick; not trusting it");
+        noteEvent("clock: modem clock did not tick");
         return false;
     }
     ESP_LOGI(CLOCK, "System clock synchronized to the modem");
@@ -356,11 +409,15 @@ bool syncTime()
 }
 
 bool modemSetup(){
+    if (eventLock == nullptr) {
+        eventLock = xSemaphoreCreateMutex();
+    }
     if (modem.begin(UART_NUM_1)) {
         modemBegun = true;
         ESP_LOGI(RESULT, "Modem initiated.");
     } else {
         ESP_LOGI(TAG, "Error: Modem initiation failed.");
+        noteEvent("modem: did not start");
         return false;
     }
 
@@ -374,11 +431,13 @@ bool modemSetup(){
     ESP_LOGI(RESULT, "Successfully configured the HTTP profile");
     } else {
     ESP_LOGE(TAG, "Error: Failed to configure HTTP profile");
+    noteEvent("modem: HTTP profile not accepted");
     return false;
     }
 
     if(!lteConnected() && !lteConnect()) {
       ESP_LOGE(TAG, "Failed to register to network");
+      noteEvent("network: not registered, gave up");
       return false;
     }
     // Nothing with a time on it may be drawn until this succeeds.
@@ -409,6 +468,7 @@ bool getData(busArray& array) {
     if(!httpPost(HTTP_POST_ENDPOINT, (const uint8_t*) jsonBody, strlen(jsonBody),
                  "application/json")) {
         ESP_LOGE(TAG, "HTTP POST failed");
+        noteEvent("fetch: request not accepted by the modem");
         return false;
     }
 
@@ -417,6 +477,7 @@ bool getData(busArray& array) {
     for (int waited = 0; !http_response_received && !http_request_failed; waited += POLL_MS) {
         if (waited >= RESPONSE_TIMEOUT_MS) {
             ESP_LOGE(TAG, "No HTTP response within %d s", RESPONSE_TIMEOUT_MS / 1000);
+            noteEvent("fetch: no answer within %d s", RESPONSE_TIMEOUT_MS / 1000);
             return false;
         }
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -427,6 +488,7 @@ bool getData(busArray& array) {
     }
     if (http_status >= 400) {
         ESP_LOGE(TAG, "Server answered with HTTP status %d", http_status);
+        noteEvent("fetch: server answered with HTTP status %d", (int) http_status);
         return false;
     }
 
@@ -435,6 +497,7 @@ bool getData(busArray& array) {
     int rows = parseArrivals(in_buf, minuteOfDay(), fresh);
     if (rows < 0) {
         ESP_LOGE(TAG, "Answer is not the stop page; keeping the previous bus times");
+        noteEvent("fetch: answer was not the stop page");
         return false;
     }
     ESP_LOGI(RESULT, "%d arrivals on the page, %d still to come", rows, fresh.size());

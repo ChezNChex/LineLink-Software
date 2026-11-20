@@ -22,6 +22,10 @@
 #define MAX_BUFFER_SIZE 20000
 
 bool modemSetup();
+// Moves the notes collected since the last call into `out`, one per line
+// (network registration, clock corrections, why a fetch failed). Returns false
+// if there are none. For the SD log.
+bool modemTakeEvents(std::string& out);
 // Fetches the stop page and fills `array` with the buses still to come.
 // Returns false, leaving `array` as it was, if the request failed, no answer
 // arrived, or the answer was not the stop page.

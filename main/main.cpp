@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstdarg>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <ctime>
@@ -16,6 +18,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "driver/gpio.h"
 #include "powerLog.h"
 
@@ -77,9 +80,14 @@ static RTC_NOINIT_ATTR Persist persist;
 static bool haveData = false;       // at least one fetch has succeeded since start-up
 static int  fetchFailures = 0;      // failed fetches in a row
 static bool sdMounted = false;
+static bool sdTried = false;
+static bool displayStarted = false;
+static bool battRecovered = false;  // woke from the low battery sleep on this start
 static int  lowBattReads = 0;
+static int  clockFallbacks = 0;     // minutes in a row timed by the ESP clock
 
 static void rebootIfDisplayStuck();
+static void logEvent(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Passes the temperature to the display, which picks its refresh mode from it
 // and refuses to draw outside the panel's range (below -15 C or above 60 C).
@@ -94,15 +102,100 @@ static void updateTemperature(){
         displaySetTemperature(static_cast<int>(lroundf(celsius)));
     }
     displayTestForceSlow(!known);
+
+    // Log every change of refresh mode, with the reading that caused it.
+    static bool modeLogged = false;
+    static DisplayMode lastMode = DisplayMode::Fast;
+    DisplayMode mode = displayGetMode();
+    if (!modeLogged || mode != lastMode) {
+        modeLogged = true;
+        lastMode = mode;
+        char reading[64];
+        if (known) {
+            snprintf(reading, sizeof(reading), "thermistor %.1f C", celsius);
+        } else if (powerDieTemperature(celsius)) {
+            snprintf(reading, sizeof(reading), "no thermistor, charger chip %.1f C", celsius);
+        } else {
+            snprintf(reading, sizeof(reading), "no temperature reading");
+        }
+        const char* what = mode == DisplayMode::Fast ? "fast refresh"
+                         : mode == DisplayMode::Slow ? "slow refresh"
+                         : "NOT UPDATING, outside the panel's temperature range";
+        logEvent("display: %s (%s)", what, reading);
+    }
 }
 
 static bool sdLogSink(const char* text){
     return fileWrite(text);
 }
 
-static void sdNote(const char* text){
-    if (sdMounted) {
-        fileWrite(text);
+// One event line: always to the console, and to the SD card with the date and
+// time in front (or "no clock" before the modem has given the time).
+static void logEvent(const char* fmt, ...){
+    char message[200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof(message), fmt, ap);
+    va_end(ap);
+    ESP_LOGI("EVENT", "%s", message);
+    if (!sdMounted) {
+        return;
+    }
+    char stamp[24];
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+        struct tm local;
+        localtime_r(&now, &local);
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+    } else {
+        snprintf(stamp, sizeof(stamp), "no clock");
+    }
+    char line[240];
+    snprintf(line, sizeof(line), "[%s] %s", stamp, message);
+    fileWrite(line);
+}
+
+// Mounts the SD card once per start. railOn = the display has already
+// switched the shared 3V3 output on.
+static void mountSd(bool railOn){
+    if (sdTried) {
+        return;
+    }
+    sdTried = true;
+    sdMounted = SDInitialize(railOn);
+}
+
+// Writes the modem's collected notes (registration, clock, fetch errors) to the log.
+static void logModemEvents(){
+    std::string notes;
+    if (!modemTakeEvents(notes)) {
+        return;
+    }
+    size_t start = 0;
+    while (start < notes.size()) {
+        size_t end = notes.find('\n', start);
+        if (end == std::string::npos) {
+            end = notes.size();
+        }
+        if (end > start) {
+            logEvent("%s", notes.substr(start, end - start).c_str());
+        }
+        start = end + 1;
+    }
+}
+
+static const char* resetName(){
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:   return "power on";
+        case ESP_RST_SW:        return "restart by firmware";
+        case ESP_RST_PANIC:     return "CRASH";
+        case ESP_RST_INT_WDT:   return "WATCHDOG (interrupt)";
+        case ESP_RST_TASK_WDT:  return "WATCHDOG (task)";
+        case ESP_RST_WDT:       return "WATCHDOG";
+        case ESP_RST_DEEPSLEEP: return "wake from sleep";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT (supply voltage dropped)";
+        case ESP_RST_EXT:       return "reset pin";
+        default:                return "other";
     }
 }
 
@@ -135,7 +228,8 @@ static void logTimeStamp(){
     if (minutes < 1) {
         minutes = 1;
     }
-    ESP_LOGW("SLEEP", "switching off for %d min", minutes);
+    logModemEvents();
+    logEvent("switching off for %d min", minutes);
     if (sdMounted) {
         SDClose();
         sdMounted = false;
@@ -166,8 +260,8 @@ static void logTimeStamp(){
 
     char text[80];
     snprintf(text, sizeof(text), "%s RETRY IN %d MIN", message ? message : "DISPLAY FAULT", minutes);
-    ESP_LOGE("MAIN", "failure %d in a row: %s", static_cast<int>(persist.failCount), text);
-    sdNote(text);
+    logModemEvents();
+    logEvent("FAILURE %d in a row: %s", static_cast<int>(persist.failCount), text);
     if (message) {
         displayMessage(text);
     }
@@ -177,7 +271,7 @@ static void logTimeStamp(){
 static void rebootIfDisplayStuck()
 {
     if (!displayIsHealthy()) {
-        ESP_LOGE("display", "panel stuck, restarting");
+        logEvent("display: panel stuck (an update or its start-up ran far too long)");
         failSleep(nullptr);
     }
 }
@@ -185,22 +279,26 @@ static void rebootIfDisplayStuck()
 // ---- Battery ------------------------------------------------------------------------------------
 
 [[noreturn]] static void lowBatterySleep(float volts){
-    ESP_LOGW("BATTERY", "battery low (%.2f V): sleeping %d min, starts again at %.2f V",
-             volts, LOW_BATT_SLEEP_MIN, BATT_OK_V);
     persist.lowBatt = 1;
+    bool drawn = false;
     if (!persist.lowBattShown) {
         // Drawn once, then left on the e-paper; later wake-ups only measure.
-        char text[64];
-        snprintf(text, sizeof(text), "LOW BATTERY %.2f V, sign switched off", volts);
-        sdNote(text);
         if (displayInit()) {
+            displayStarted = true;
+            displayWaitIdle(35000);     // panel start-up, which also switches the SD card's supply on
+            mountSd(true);
             updateTemperature();
             // Refused when it is too cold to draw; tried again at the next wake-up.
             if (displayLowBattery() && displayWaitIdle(120000) && displayIsHealthy()) {
                 persist.lowBattShown = 1;
+                drawn = true;
             }
         }
     }
+    mountSd(displayStarted);    // no-op if already mounted
+    logEvent("LOW BATTERY %.2f V: everything off, next check in %d min, starts again at %.2f V%s",
+             volts, LOW_BATT_SLEEP_MIN, BATT_OK_V,
+             drawn ? " (low battery screen drawn)" : (persist.lowBattShown ? "" : " (screen NOT drawn)"));
     sleepFor(LOW_BATT_SLEEP_MIN);
 }
 
@@ -215,6 +313,7 @@ static void batteryCheck(bool atBoot){
     if (persist.lowBatt) {
         if (volts >= BATT_OK_V) {
             ESP_LOGI("BATTERY", "battery back at %.2f V: starting again", volts);
+            battRecovered = true;       // logged with the start-up line, once the SD card is mounted
             persist.lowBatt = 0;
             persist.lowBattShown = 0;
             return;
@@ -240,7 +339,9 @@ static void updateDisplay(){
     shownMinute = now / 60;
     if (fetchFailures >= FETCH_FAILS_FOR_MESSAGE) {
         // Old bus times are worse than none.
-        displayMessage("BUS TIMES UNAVAILABLE");
+        if (!displayMessage("BUS TIMES UNAVAILABLE")) {
+            ESP_LOGW("display", "message refused");
+        }
     } else if (haveData) {
         DisplayBoard board;
         if (boardFromBuses(array, board, now)) {
@@ -286,11 +387,18 @@ static void waitForNextMinute(){
         }
         ClockSync result = syncTimeAt(target, WAKE_EARLY_MS + TICK_TIMEOUT_MS);
         if (result == ClockSync::Reached) {
+            if (clockFallbacks > 0) {
+                logEvent("clock: modem clock answering again after %d min on the ESP clock", clockFallbacks);
+                clockFallbacks = 0;
+            }
             return;
         }
         if (result == ClockSync::NoAnswer && nowMs() >= target * 1000) {
             // Modem not answering: fall back to the ESP clock, last set from the modem.
             ESP_LOGW("CLOCK", "modem clock unavailable, using the ESP clock for this minute");
+            if (clockFallbacks++ % 60 == 0) {       // first time, then once an hour
+                logEvent("clock: modem clock not answering, using the ESP clock");
+            }
             return;
         }
         // Behind: the ESP clock was ahead and has been pulled back; wait again.
@@ -348,16 +456,20 @@ static void fetchData(){
     struct tm timeinfo;
     localtime_r(&now, &timeinfo);
     getTimeStamp(timeStamp, &timeinfo);
-    sdNote(timeStamp.c_str());
+    logModemEvents();
 
     if (ok) {
         array.sort();
         logBuses();
+        if (fetchFailures > 0) {
+            logEvent("fetch working again after %d failed", fetchFailures);
+        }
         haveData = true;
         fetchFailures = 0;
         persist.failCount = 0;      // working again: the next failure starts with the shortest wait
         dataCounter = nextFetchMinutes(timeinfo);
         if (sdMounted) {
+            fileWrite(timeStamp);
             fileWrite(array);
             fileWrite(receiveDataUsage());
         }
@@ -366,8 +478,8 @@ static void fetchData(){
         // next minute; after FETCH_FAILS_FOR_MESSAGE the board gives way to a message.
         fetchFailures++;
         dataCounter = 1;
-        ESP_LOGE("MAIN", "fetch failed (%d in a row)", fetchFailures);
-        sdNote("Fetch failed");
+        logEvent("fetch FAILED (%d in a row)%s", fetchFailures,
+                 fetchFailures == FETCH_FAILS_FOR_MESSAGE ? ": board replaced by BUS TIMES UNAVAILABLE" : "");
         if (fetchFailures >= FETCH_FAILS_FOR_RESTART) {
             failSleep("BUS TIMES UNAVAILABLE");
         }
@@ -400,7 +512,29 @@ extern "C" void app_main(void)
     batteryCheck(true);
 
     //Display Initialization
-    displayInit();
+    displayStarted = displayInit();
+
+    // SD card as early as possible, so start-up problems are logged too. It
+    // shares the 3V3 output with the display, which switches it on while the
+    // panel starts; wait for that (the card is mounted even if the panel hangs).
+    displayWaitIdle(35000);
+    mountSd(true);
+    {
+        float volts = 0, amps = 0;
+        bool battery = powerBattery(volts, amps);
+        char batteryText[64] = "battery not read";
+        if (battery) {
+            snprintf(batteryText, sizeof(batteryText), "battery %.2f V %+.2f A", volts, amps);
+        }
+        logEvent("START: %s, failures in a row %d, %s%s", resetName(),
+                 static_cast<int>(persist.failCount), batteryText,
+                 battRecovered ? ", back from low battery sleep" : "");
+    }
+    if (sdMounted) {
+        powerSetLogSink(sdLogSink);     // from here on the power log also goes to the SD card
+    }
+    rebootIfDisplayStuck();
+
     updateTemperature();    // before the first draw, so the refresh mode matches the temperature
     displayMessage("CONNECTING");
 
@@ -409,13 +543,8 @@ extern "C" void app_main(void)
         failSleep("NO CONNECTION");
     }
 
-    // The display has switched the 3V3 output on by now; the SD card shares it.
-    displayWaitIdle(60000);
-    rebootIfDisplayStuck();
-    sdMounted = SDInitialize(true);
-    if (sdMounted) {
-        powerSetLogSink(sdLogSink);     // from here on the power log also goes to the SD card
-    }
+    logModemEvents();
+    logEvent("connected, clock set");
 
     fetchData();
 
@@ -441,6 +570,7 @@ extern "C" void app_main(void)
         powerLog();
         updateTemperature();
         batteryCheck(false);
+        logModemEvents();
 
         if (counter >= dataCounter){
             fetchData();
