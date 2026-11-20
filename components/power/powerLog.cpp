@@ -34,6 +34,7 @@
 #include <string>
 #include <time.h>
 #include "driver/gpio.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 
 static const char* TAG = "POWER";
@@ -46,6 +47,7 @@ static const float CHARGE_WARM_A   = 0.50f;   // regions 5, 6 (45..60 C); firmwa
 static const float VCHARGE_V       = 4.10f;   // per cell, regions 2..4 (cell max is 4.20 V; 4.10 V for margin and life)
 static const float VCHARGE_WARM_V  = 4.00f;   // per cell, regions 5, 6
 static const float TERM_FRACTION   = 0.10f;   // C/x termination at 10 % of the charge current
+static const uint16_t MAX_CV_TIME_S = 14400;  // charging ends after 4 h at full voltage even if the current never drops (chip default)
 
 // ---- Temperature window (board thermistor) ------------------------------------------
 // The thermistor is on the board, not on the cell, and the charger warms the
@@ -489,6 +491,46 @@ static int         g_sinceChangedDump = 1 << 30;   // minutes since a dump cause
 static int         g_inWindowCount = 0;         // in-window readings in a row while blocked
 static int         g_failCount = 0;             // minutes in a row with failed telemetry
 static int         g_notFoundAge = 0;
+static bool        g_tempHistory = false;       // false = no valid reading since power-on: the first one decides at once
+static bool        g_dieValid = false;          // LTC4015 die temperature from the last reading
+static float       g_dieC = NAN;
+static bool        g_battValid = false;         // battery voltage from the last reading
+static float       g_battV = NAN;               // per cell
+static float       g_battA = NAN;               // into the battery (+ = charging)
+
+// The temperature lockout survives restarts and deep sleep (not loss of power).
+// Without this every restart began a new RESUME_CONFIRM_LOGS-minute wait with
+// charging suspended, so a sign that kept restarting never charged; and a
+// restart must not cancel a cold lockout either.
+static const uint32_t KEEP_MAGIC = 0x50574B31;   // "PWK1"
+struct Keep {
+    uint32_t magic;
+    uint8_t  tempBlock;
+    uint8_t  inWindowCount;
+    uint8_t  tempHistory;
+    uint8_t  pad;
+};
+static RTC_NOINIT_ATTR Keep g_keep;
+
+static void saveKeep() {
+    g_keep.magic = KEEP_MAGIC;
+    g_keep.tempBlock = g_tempBlock ? 1 : 0;
+    g_keep.inWindowCount = (uint8_t)g_inWindowCount;
+    g_keep.tempHistory = g_tempHistory ? 1 : 0;
+    g_keep.pad = 0;
+}
+
+static void loadKeep() {
+    if (g_keep.magic != KEEP_MAGIC || g_keep.tempBlock > 1 || g_keep.tempHistory > 1 ||
+        g_keep.inWindowCount > RESUME_CONFIRM_LOGS) {
+        return;   // power-on, or not ours: start from "no reading yet"
+    }
+    g_tempHistory = g_keep.tempHistory != 0;
+    if (g_tempHistory) {
+        g_tempBlock = g_keep.tempBlock != 0;
+        g_inWindowCount = g_keep.inWindowCount;
+    }
+}
 
 struct Telemetry {
     bool ok;            // all reads succeeded
@@ -547,6 +589,14 @@ static void readTelemetry(Telemetry& t) {
     t.iin  = iin * ISENSE_LSB_V / RSNSI_OHM;
     t.dieC = (tdie - 12010) / 45.6f;
     t.ntcC = ntcTempC(t.ntcRaw, &t.ntcStatus);
+
+    // For main: battery voltage (Li-ion scale only) and a back-up temperature.
+    const bool usable = t.ok && t.fresh;
+    g_battValid = usable && t.chem == 0;
+    g_battV = t.vbatCell;
+    g_battA = t.ibat;
+    g_dieValid = usable && t.dieC > -60.0f && t.dieC < 150.0f;
+    g_dieC = t.dieC;
 }
 
 // ---- Charge settings ---------------------------------------------------------------------
@@ -598,6 +648,7 @@ static bool applyChargeSettings(bool& changed) {
         {REG_ICHARGE_JEITA_6_5,   (uint16_t)((iWarmCode << 5) | iWarmCode),       0x03FF, "ICHARGE_JEITA_6_5"},
         {REG_ICHARGE_TARGET,      iCode,                                          0x001F, "ICHARGE_TARGET"},
         {REG_C_OVER_X_THRESHOLD,  cOverXCode(ichargeAmps(iCode) * TERM_FRACTION), 0xFFFF, "C_OVER_X_THRESHOLD"},
+        {REG_MAX_CV_TIME,         MAX_CV_TIME_S,                                  0xFFFF, "MAX_CV_TIME"},
         {REG_JEITA_T1,            wantT1,                                         0xFFFF, "JEITA_T1"},
         // en_jeita = 1, en_lead_acid_temp_comp = 0, en_c_over_x_term = 1
         {REG_CHARGER_CONFIG_BITS, (uint16_t)(CCFG_EN_JEITA | CCFG_EN_C_OVER_X_TERM), 0x0007, "CHARGER_CONFIG_BITS"},
@@ -724,11 +775,20 @@ static void updateTemperature(const Telemetry& t) {
     }
     g_tempValid = true;
     g_tempC = t.ntcC;
+    const bool firstReading = !g_tempHistory;
+    g_tempHistory = true;
 
     if (g_tempBlock) {
         if (t.ntcC >= COLD_RESUME_C && t.ntcC <= HOT_RESUME_C) {
+            if (firstReading) {
+                // First reading since power-on: nothing has been too cold or too
+                // hot, and the board has not been warmed by charging yet.
+                g_tempBlock = false;
+                g_inWindowCount = 0;
+                logLine(ESP_LOG_INFO, "thermistor %.1f C is inside the charge window at power-on", t.ntcC);
+            }
             // Only after several minutes in the window, so a cold cell has time to warm with the board.
-            if (++g_inWindowCount >= RESUME_CONFIRM_LOGS) {
+            else if (++g_inWindowCount >= RESUME_CONFIRM_LOGS) {
                 g_tempBlock = false;
                 g_inWindowCount = 0;
                 logLine(ESP_LOG_INFO, "thermistor %.1f C has been inside the charge window for %d readings",
@@ -829,6 +889,7 @@ static void runChecks(bool boot) {
     Telemetry t;
     readTelemetry(t);
     updateTemperature(t);
+    saveKeep();
     checkElectrical(t);
     enforceSuspend();
     telemetryLine(t);
@@ -869,6 +930,7 @@ void powerSetup() {
     lineMode(PIN_SCL);
     delay(2);
     busRecover();
+    loadKeep();
 
     int acks = 0;
     for (int i = 0; i < 20; ++i) acks += probe() ? 1 : 0;
@@ -910,5 +972,18 @@ void powerSetLogSink(PowerLogSink sink) {
 bool powerTemperature(float& celsius) {
     if (!g_tempValid) return false;
     celsius = g_tempC;
+    return true;
+}
+
+bool powerDieTemperature(float& celsius) {
+    if (!g_dieValid) return false;
+    celsius = g_dieC;
+    return true;
+}
+
+bool powerBattery(float& voltsPerCell, float& chargeAmps) {
+    if (!g_chargerFound || !g_battValid) return false;
+    voltsPerCell = g_battV;
+    chargeAmps = g_battA;
     return true;
 }

@@ -11,7 +11,7 @@ void busArray::setEntry(std::string newRoute, int newETA){
 }
 
 std::string busArray::getRoute(int index) {
-    if (index >= Array.size()){
+    if (index < 0 || index >= static_cast<int>(Array.size())){
         return "N/A";
     }
     std::vector<busEntry>::iterator it = Array.begin() + index;
@@ -19,7 +19,7 @@ std::string busArray::getRoute(int index) {
 }
 
 int busArray::getETA(int index) {
-    if (index >= Array.size()){
+    if (index < 0 || index >= static_cast<int>(Array.size())){
         return -1;
     }
     std::vector<busEntry>::iterator it = Array.begin() + index;
@@ -38,15 +38,13 @@ void busArray::sort(){
     std::sort(Array.begin(), Array.end(), [](const busEntry& a, const busEntry& b) {return a.eta < b.eta;});
 }
 
+// One minute has passed: every ETA drops by one and buses that have left
+// (ETA below zero) are removed. Safe on an empty list.
 void busArray::update(){
-    for (std::vector<busEntry>::iterator it = Array.begin(); it != Array.end(); it++){
-        it->eta -= 1;
-        if (it->eta <= -1){
-            std::vector<busEntry> newArray (Array.begin() + 1, Array.end());
-            Array.clear();
-            Array.assign(newArray.begin(), newArray.end());
-            it = Array.begin();
-            it->eta -= 1;
-        }
+    for (busEntry& entry : Array) {
+        entry.eta -= 1;
     }
+    Array.erase(std::remove_if(Array.begin(), Array.end(),
+                               [](const busEntry& entry) { return entry.eta < 0; }),
+                Array.end());
 }

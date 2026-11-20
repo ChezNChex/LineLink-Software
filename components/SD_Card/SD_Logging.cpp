@@ -1,6 +1,12 @@
 #include "SD_Logging.h"
 
-static void power3v3On() {
+// The 3V3 output (LOW = on) also feeds the display. If it is already on it
+// must be left alone: the soft-start ramp begins from "off" and would cut the
+// display's power for a moment.
+static void power3v3On(bool alreadyOn) {
+    if (alreadyOn) {
+        return;
+    }
     ledcAttach(PWR_3V3_EN, 20000, 8);
     for (int duty = 255; duty >= 0; duty -= 5) {
         ledcWrite(PWR_3V3_EN, duty);
@@ -29,9 +35,9 @@ bool activeSDCard(){
     return SD_MMC.cardType() != CARD_NONE;
 }
 
-bool SDInitialize(){
+bool SDInitialize(bool railAlreadyOn){
     pinMode(SD_DETECT_PIN, INPUT_PULLUP);
-    power3v3On();
+    power3v3On(railAlreadyOn);
     vTaskDelay(pdMS_TO_TICKS(1000));
     ESP_LOGI(SDCARD, "Card detect (IO%d) reads: %s\n", SD_DETECT_PIN, digitalRead(SD_DETECT_PIN) ? "HIGH" : "LOW");
     SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_DAT0_PIN);
@@ -47,50 +53,7 @@ bool SDInitialize(){
 
     listRoot();
 
-    // If there is no input file yet, create one so the test has something to read.
-    if (!SD_MMC.exists(TEST_PATH)) {
-        ESP_LOGI(SDCARD, "%s not found, creating a sample one...\n", TEST_PATH);
-        File f = SD_MMC.open(TEST_PATH, FILE_WRITE);
-        if (f) {
-            f.println("Hello from the input file!");
-            f.println("This line was created by the Walter SD test.");
-            f.close();
-        }
-    }
-
-    File in = SD_MMC.open(TEST_PATH, FILE_READ);
-    if (!in) {
-        ESP_LOGE(ERROR, "Could not open %s for reading.\n", TEST_PATH);
-        return false;
-    }
-    String contents = in.readString();
-    in.close();
-
-    ESP_LOGI(SDCARD, "----%s (%u bytes) ----\n", TEST_PATH, contents.length());
-    ESP_LOGI(SDCARD, "%s", contents.c_str());
-    ESP_LOGI(SDCARD, "\n---- end ----\n");
-
-    /*
-    File out = SD_MMC.open(OUTPUT_PATH, FILE_WRITE);
-    if (!out) {
-        ESP_LOGE(ERROR, "[ERROR] Could not open %s for writing.\n", OUTPUT_PATH);
-        return false;
-    }
-    out.printf("Copied from %s by Walter at %lu ms uptime:\n", INPUT_PATH, millis());
-    out.print(contents);
-    out.close();
-    ESP_LOGI(SDCARD, "Wrote %s\n\n", OUTPUT_PATH);
-    File check = SD_MMC.open(OUTPUT_PATH, FILE_READ);
-    if (check) {
-        ESP_LOGI(SDCARD, "---- %s ----\n", OUTPUT_PATH);
-        //while (check.available()) ESP_LOGI(SDCARD, check.read());
-        while (check.available()) Serial.write(check.read());
-        ESP_LOGI(SDCARD, "---- end ----");
-        check.close();
-    }
-    */
     //SD_MMC.end();
-    ESP_LOGI(SDCARD, "Test Completed.");
    return true;
 }
 

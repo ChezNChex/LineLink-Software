@@ -249,7 +249,7 @@ static void drawDash(int32_t x, int32_t baseline, uint16_t colour)
 // 4. Screen layouts (display task only)
 // ===========================================================================
 
-enum class Kind : uint8_t { None = 0, Board, Message, Blank };
+enum class Kind : uint8_t { None = 0, Board, Message, Blank, LowBattery };
 
 // Everything visible on a screen, normalised (validated, uppercased).
 // Zero-filled so screens can be compared with memcmp.
@@ -477,6 +477,33 @@ static void renderMessage(const Screen& s)
     {
         ESP_LOGW(TAG, "message too long to fit, truncated: \"%s\"", s.text);
     }
+}
+
+// Low battery: an almost empty battery symbol with "LOW BATTERY" under it.
+static void renderLowBattery()
+{
+    s_panel.clear();
+    fillRect(0, 0, cfg::W, cfg::BAR_H, myColours.black);
+    fillRect(0, cfg::H - cfg::BAR_H, cfg::W, cfg::BAR_H, myColours.black);
+
+    const char* text = "LOW BATTERY";
+    const BusFont& font = (textWidth(FONT_ROW, text) <= cfg::MSG_W) ? FONT_ROW : FONT_BAR;
+
+    // Battery body with a terminal on the right; one thin bar of charge left
+    const int32_t bodyW = 380, bodyH = 180, wall = 16, tipW = 28, tipH = 76, gap = 14, chargeW = 44;
+    const int32_t space = 56;                                  // between the symbol and the text
+    const int32_t areaTop = cfg::BAR_H;
+    const int32_t areaH = cfg::H - 2 * cfg::BAR_H;
+    const int32_t blockH = bodyH + space + font.cap;
+    const int32_t top = areaTop + (areaH - blockH) / 2;
+    const int32_t left = (cfg::W - bodyW - tipW) / 2;
+
+    fillRect(left, top, bodyW, bodyH, myColours.black);
+    fillRect(left + wall, top + wall, bodyW - 2 * wall, bodyH - 2 * wall, myColours.white);
+    fillRect(left + bodyW, top + (bodyH - tipH) / 2, tipW, tipH, myColours.black);
+    fillRect(left + wall + gap, top + wall + gap, chargeW, bodyH - 2 * (wall + gap), myColours.black);
+
+    drawTextCentre(font, top + bodyH + space + font.cap, text, strlen(text), myColours.black);
 }
 
 // ===========================================================================
@@ -795,8 +822,15 @@ static bool drawMessageSequence(const Request& req, DisplayMode mode)
     {
         return false;
     }
-    renderMessage(req.screen);
-    panelUpdate(mode == DisplayMode::Slow, "message");
+    if (req.screen.kind == Kind::LowBattery)
+    {
+        renderLowBattery();
+    }
+    else
+    {
+        renderMessage(req.screen);
+    }
+    panelUpdate(mode == DisplayMode::Slow, (req.screen.kind == Kind::LowBattery) ? "low battery" : "message");
     Lock l;
     S.fastCount = 0;
     return true;
@@ -860,7 +894,8 @@ static void process(const Request& req)
     switch (req.screen.kind)
     {
         case Kind::Board:   complete = drawBoardSequence(req, mode); break;
-        case Kind::Message: complete = drawMessageSequence(req, mode); break;
+        case Kind::Message:
+        case Kind::LowBattery: complete = drawMessageSequence(req, mode); break;
         case Kind::Blank:   complete = drawBlankSequence(mode); break;
         default: break;
     }
@@ -1133,6 +1168,19 @@ bool displayBlank()
     return submit(req);
 }
 
+bool displayLowBattery()
+{
+    if (!S.inited)
+    {
+        ESP_LOGE(TAG, "displayLowBattery() before displayInit()");
+        return false;
+    }
+    Request req;
+    memset(&req, 0, sizeof(req));
+    req.screen.kind = Kind::LowBattery;
+    return submit(req);
+}
+
 void displayTestForceSlow(bool on)
 {
     if (!S.inited)
@@ -1140,6 +1188,10 @@ void displayTestForceSlow(bool on)
         return;
     }
     Lock l;
+    if (S.forceSlow == on)
+    {
+        return;   // called every minute: only log a change
+    }
     S.forceSlow = on;
     ESP_LOGW(TAG, "TEST: force slow mode %s", on ? "ON" : "OFF");
 }

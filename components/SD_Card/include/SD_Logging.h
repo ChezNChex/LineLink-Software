@@ -1,3 +1,4 @@
+#pragma once
 #include <Arduino.h>
 #include <FS.h>
 #include <SD_MMC.h>
@@ -14,8 +15,6 @@
 
 #define PWR_3V3_EN 0
 
-static const char* TEST_PATH  = "/input.txt";
-
 static const char* LOG = "/Log.txt";
 
 #define MOUNT_POINT "/sdcard"
@@ -23,7 +22,9 @@ static const char* LOG = "/Log.txt";
 static const char *SDCARD = "SD Card";
 static const char *ERROR = "Error";
 
-bool SDInitialize();
+// Mounts the card. Pass true if the 3V3 output (IO0) is already switched on,
+// which it is once the display has started, so its power is not interrupted.
+bool SDInitialize(bool railAlreadyOn = false);
 bool fileWrite(std::string& data);
 bool fileWrite(const char* data);
 bool fileWrite(int data);

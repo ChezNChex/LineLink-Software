@@ -14,7 +14,8 @@ typedef bool (*PowerLogSink)(const char* text);
 
 // Finds the charger, applies the safe settings, logs every setting register and
 // takes a first temperature reading. Charging stays suspended until a valid
-// thermistor reading inside the charge window allows it.
+// thermistor reading inside the charge window allows it. A lockout for cold or
+// heat is remembered across restarts and deep sleep.
 void powerSetup();
 
 // Call once per minute. Re-applies the settings if the chip lost them, reads
@@ -29,3 +30,14 @@ void powerSetLogSink(PowerLogSink sink);
 // Latest valid thermistor reading. Returns false if there is none (charger not
 // found, thermistor open/shorted, or the last read failed).
 bool powerTemperature(float& celsius);
+
+// Temperature of the charger chip itself, for when the thermistor has no valid
+// reading. It runs warmer than the surroundings, so it is only a rough guide.
+// Returns false if the last read failed.
+bool powerDieTemperature(float& celsius);
+
+// Battery voltage per cell and current into the battery (positive = charging,
+// negative = discharging) from the latest reading. Returns false if there is
+// no valid reading (charger not found, read failed, or the chemistry jumpers
+// are not Li-ion).
+bool powerBattery(float& voltsPerCell, float& chargeAmps);

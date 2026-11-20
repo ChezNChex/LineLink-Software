@@ -89,6 +89,10 @@ bool displayMessage(const char* text);
 // White screen.
 bool displayBlank();
 
+// Low battery screen: a nearly empty battery symbol over "LOW BATTERY".
+// Drawn with a clean refresh, like a message.
+bool displayLowBattery();
+
 // ---------------------------------------------------------------------------
 // Testing only
 // ---------------------------------------------------------------------------

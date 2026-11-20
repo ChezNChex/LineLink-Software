@@ -5,6 +5,8 @@
 #include <ctime>
 #include <sys/time.h>
 #include "esp_timer.h"
+#include "esp_sleep.h"
+#include "arrivals.h"
 
 static constexpr const char* INITIALIZE = "Initialization";
 static constexpr const char* PROCESS = "Process";
@@ -14,6 +16,8 @@ static constexpr const char* CLOCK = "CLOCK";
 
 static volatile bool http_response_received = false;
 static volatile bool http_request_failed = false;
+static volatile int http_status = 0;
+static bool modemBegun = false;
 
 WalterModem modem;
 WalterModemRsp rsp = {};
@@ -55,7 +59,7 @@ bool lteDisconnect()
 
   /* Wait for the network to become available */
   WalterModemNetworkRegState regState = modem.getNetworkRegState();
-  while(regState != WALTER_MODEM_NETWORK_REG_NOT_SEARCHING) {
+  for(int i = 0; i < 100 && regState != WALTER_MODEM_NETWORK_REG_NOT_SEARCHING; i++) {
     vTaskDelay(pdMS_TO_TICKS(100));
     regState = modem.getNetworkRegState();
   }
@@ -163,6 +167,8 @@ static void myHTTPEventHandler(WMHTTPEventType event, const WMHTTPEventData* dat
              "HTTP: Message received on profile %d. (status: %d | content-type: %s | size: %u)",
              data->profile_id, data->status, data->content_type, data->data_len);
 
+    http_status = data->status;
+
     /* Keep room for the terminator, the message is printed as a string */
     if(data->data_len >= sizeof(in_buf)) {
       ESP_LOGI(TAG, "Could not receive HTTP message for profile %d (%u bytes do not fit)",
@@ -235,71 +241,6 @@ bool httpPost(const char* path, const uint8_t* body, size_t bodyLen,
   }
   ESP_LOGI(TAG, "HTTP POST successfully sent");
   return true;
-}
-
-void parseData(std::string data, busArray& array) {
-  
-  setenv("TZ", "CST6CDT", 1);
-  tzset();
-  time_t now;
-  time(&now);
-  struct tm * timeinfo;
-  timeinfo = localtime(&now);
-  char currHour[64];
-  strftime(currHour, sizeof(currHour), "%H", timeinfo);
-  char currMin[64];
-  strftime(currMin, sizeof(currMin), "%M", timeinfo);
-  std::string hou = currHour;
-  std::string min = currMin;
-  int current = (stoi(hou) * 60) + stoi(min);
-
-  int count = 0;
-  size_t pos = 0;
-  size_t start = -1;
-  size_t end = -1;
-
-  std::string route;
-  std::string eta;
-
-  array.clear();
-  while (pos != -1) {
-    // Find all Route cells
-    pos = data.find("<div class=\"route-abbr", pos);
-    if (pos == -1) break;
-
-    // Extract the route
-    start = data.find(">", pos) + 8;
-    end = data.find("<", start) - 6;
-    route = data.substr(start, end - start);
-
-    // Find all EDT cells
-    pos = data.find("<div class=\"edt-cell", pos);
-    if (pos == -1) break;
-
-    // Extract the time
-    start = data.find(">", pos) + 3;
-    end = data.find("M", start) + 1;
-    if (end == -1 || end - start >= 12) break;
-    eta = data.substr(start, end - start);
- 
-    
-    int hours = 0;
-    int minutes = 0;
-    std::string M = eta.substr(eta.size() - 2, 1);
-    if (M == "P") {
-    hours += 12;
-    }
-    size_t ptr = eta.find(":");
-    if (ptr == -1) break;
-    hours += stoi(eta.substr(0, ptr));
-    minutes = stoi(eta.substr(ptr + 1, 2)) + (hours * 60);
-    ESP_LOGI(PROCESS, "Route: %s, ETA: %d Minutes Away", route.c_str(), (minutes - current));
-    if ((minutes - current) >= 0){
-      array.setEntry(route, (minutes - current));
-    }
-    pos = end;
-    count++;
-  }
 }
 
 // --- Clock -------------------------------------------------------------------
@@ -416,6 +357,7 @@ bool syncTime()
 
 bool modemSetup(){
     if (modem.begin(UART_NUM_1)) {
+        modemBegun = true;
         ESP_LOGI(RESULT, "Modem initiated.");
     } else {
         ESP_LOGI(TAG, "Error: Modem initiation failed.");
@@ -446,18 +388,58 @@ bool modemSetup(){
     return true;
 }
 
-void getData(busArray& array) {
-    //if(!httpGet(HTTP_GET_ENDPOINT)) {
-    //  ESP_LOGE(TAG, "HTTP GET failed");
-    //}
+// Minutes after local midnight, for turning the page's clock times into ETAs.
+static int minuteOfDay()
+{
+    time_t now = time(nullptr);
+    struct tm local;
+    localtime_r(&now, &local);
+    return local.tm_hour * 60 + local.tm_min;
+}
+
+bool getData(busArray& array) {
+    static const int RESPONSE_TIMEOUT_MS = 30000;
+    static const int POLL_MS = 100;
+
+    http_response_received = false;
+    http_request_failed = false;
+    http_status = 0;
+
     const char jsonBody[] = "{\"stop\":{\"StopId\":411}}";
     if(!httpPost(HTTP_POST_ENDPOINT, (const uint8_t*) jsonBody, strlen(jsonBody),
                  "application/json")) {
-                  ESP_LOGE(TAG, "HTTP POST failed");
+        ESP_LOGE(TAG, "HTTP POST failed");
+        return false;
     }
-    vTaskDelay(pdMS_TO_TICKS(10000));
-    std::string data ((char*)in_buf);
-    parseData(data, array);
+
+    // The answer arrives in myHTTPEventHandler. Wait for it instead of a fixed
+    // time: this returns as soon as it is in, and a missing answer is noticed.
+    for (int waited = 0; !http_response_received && !http_request_failed; waited += POLL_MS) {
+        if (waited >= RESPONSE_TIMEOUT_MS) {
+            ESP_LOGE(TAG, "No HTTP response within %d s", RESPONSE_TIMEOUT_MS / 1000);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+    }
+    if (!http_response_received) {
+        ESP_LOGE(TAG, "HTTP response could not be received");
+        return false;
+    }
+    if (http_status >= 400) {
+        ESP_LOGE(TAG, "Server answered with HTTP status %d", http_status);
+        return false;
+    }
+
+    // Parsed into a separate list, so a bad answer never wipes the buses already known.
+    busArray fresh;
+    int rows = parseArrivals(in_buf, minuteOfDay(), fresh);
+    if (rows < 0) {
+        ESP_LOGE(TAG, "Answer is not the stop page; keeping the previous bus times");
+        return false;
+    }
+    ESP_LOGI(RESULT, "%d arrivals on the page, %d still to come", rows, fresh.size());
+    array = fresh;
+    return true;
 }
 
 int receiveDataUsage(){
@@ -468,4 +450,20 @@ int receiveDataUsage(){
 
 void modemLightSleep(int sec, bool sleep){
   modem.sleep(sec, sleep);
+}
+
+void modemDeepSleep(uint32_t seconds){
+  if (seconds == 0) {
+    seconds = 1;
+  }
+  if (modemBegun) {
+    // Radio off first, or the modem keeps searching and draining the battery
+    // while the ESP32 sleeps. Failure is ignored: we are going to sleep anyway.
+    if (!modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM)) {
+      ESP_LOGW(TAG, "Could not switch the modem radio off before sleeping");
+    }
+    modem.sleep(seconds, false);    // does not return: wakes up as a restart
+  }
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
+  esp_deep_sleep_start();
 }

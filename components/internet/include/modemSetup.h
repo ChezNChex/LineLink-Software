@@ -1,3 +1,4 @@
+#pragma once
 #include <driver/uart.h>
 #include <esp_mac.h>
 #include <esp_log.h>
@@ -21,10 +22,16 @@
 #define MAX_BUFFER_SIZE 20000
 
 bool modemSetup();
-void getData(busArray& array);
-void espPrint(char chr);
+// Fetches the stop page and fills `array` with the buses still to come.
+// Returns false, leaving `array` as it was, if the request failed, no answer
+// arrived, or the answer was not the stop page.
+bool getData(busArray& array);
 int receiveDataUsage();
 void modemLightSleep(int sec, bool sleep);
+// Switches the modem radio off and puts the whole board into deep sleep.
+// Does not return: the firmware restarts from app_main() when the time is up.
+// Also works if the modem was never started.
+[[noreturn]] void modemDeepSleep(uint32_t seconds);
 // Blocking. Waits for network time from the modem, then sets the system clock
 // at the start of a second. Returns false if no valid time arrives.
 bool syncTime();
