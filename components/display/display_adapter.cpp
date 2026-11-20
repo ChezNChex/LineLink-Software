@@ -18,9 +18,8 @@ static bool clockIsSet(time_t now)
     return now > 1700000000;   // after Nov 2023 = someone has set the clock
 }
 
-bool boardFromBuses(busArray& buses, DisplayBoard& out)
+bool boardFromBuses(busArray& buses, DisplayBoard& out, time_t now)
 {
-    time_t now = time(nullptr);
     if (!clockIsSet(now))
     {
         ESP_LOGW(TAG, "adapter: clock not set yet, no board built");

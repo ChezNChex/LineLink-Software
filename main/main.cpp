@@ -1,8 +1,11 @@
 #include <cstdio>
+#include <cstdlib>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <ctime>
 #include <algorithm>
+#include <sys/time.h>
 #include "modemSetup.h"
 #include "SD_Logging.h"
 #include "display.h"
@@ -18,31 +21,62 @@ busArray array;
 
 std::string day;
 int hour;
-int second;
-int currentMin = -1;
 std::string timeStamp;
 
 int counter = 0;
 int dataCounter = 0;
 
-static void displayDemo()
-{
-    displayInit();
-    displayTestForceSlow(false);        // Temporary until temperature sensor reading code is implemented
-    //displaySetTemperature(temp);
-    displayMessage("CONNECTING");
+// Minute (Unix time / 60) of the board most recently sent to the display.
+static time_t shownMinute = 0;
+
+// Timing of the minute change. The ESP clock (internal RC oscillator in light
+// sleep) only decides when to wake; the modem's network clock decides when the
+// new minute has actually started, so the display never changes early.
+static const int64_t  WAKE_EARLY_MS = 1500;      // wake this long before the minute, then watch the modem clock
+static const int64_t  MIN_SLEEP_MS = 500;        // shorter than this is not worth a light sleep
+static const uint32_t TICK_TIMEOUT_MS = 5000;    // extra time allowed for the modem to reach the minute
+
+// Passes the charger's thermistor reading to the display, which picks its
+// refresh mode from it. With no valid reading the display keeps the last one.
+static void updateTemperature(){
+    float celsius;
+    bool known = powerTemperature(celsius);
+    if (known) {
+        displaySetTemperature(static_cast<int>(lroundf(celsius)));
+    }
+    // Slow refresh works across the panel's whole range, so use it while the
+    // temperature is unknown rather than assuming it is warm enough for Fast.
+    displayTestForceSlow(!known);
 }
 
-static void updateDisplay(){
-    DisplayBoard board;
-    if (boardFromBuses(array, board)) {
-        displayBoard(board);
-    }
+static bool sdLogSink(const char* text){
+    return fileWrite(text);
+}
+
+static void rebootIfDisplayStuck()
+{
     if (!displayIsHealthy()) {
         ESP_LOGE("display", "panel stuck, rebooting");
         SDClose();
+        displayPowerOff();
         esp_restart();
     }
+}
+
+static void updateDisplay(){
+    time_t now = time(nullptr);
+    shownMinute = now / 60;
+    DisplayBoard board;
+    if (boardFromBuses(array, board, now)) {
+        displayBoard(board);
+    }
+    rebootIfDisplayStuck();
+}
+
+static int64_t nowMs(){
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
 }
 
 void getTime(int& hour, std::string& day, tm* timeinfo){
@@ -51,12 +85,6 @@ void getTime(int& hour, std::string& day, tm* timeinfo){
     day = day_buffer;
     hour = timeinfo->tm_hour + timeinfo->tm_isdst;
 }
-int nextMinute(tm* timeinfo){
-    time_t now;
-    time(&now);
-    localtime_r(&now, timeinfo);
-    return 60 - timeinfo->tm_sec;
-}
 
 void getTimeStamp(std::string& timeStamp, tm* timeinfo){
     char buffer[100];
@@ -64,115 +92,150 @@ void getTimeStamp(std::string& timeStamp, tm* timeinfo){
     timeStamp = buffer;
 }
 
-void lightSleep(tm* timeinfo){
-
-    time_t now;
-    time(&now);
-    localtime_r(&now, timeinfo);
-
-    int second = timeinfo->tm_sec;
-    int next = 60 - second;
-
-    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(next) * 1000000UL));
-    getTimeStamp(timeStamp, timeinfo);
+static void logTimeStamp(){
+    time_t now = time(nullptr);
+    struct tm timeinfo;
+    localtime_r(&now, &timeinfo);
+    getTimeStamp(timeStamp, &timeinfo);
     ESP_LOGI("MAIN", "Time Stamp: %s", timeStamp.c_str());
-    ESP_LOGI("SLEEP", "sleep time: %d seconds", 60 - second);
-    //modemLightSleep(next, true);                              // Set modem to light sleep (might need modem for time)
-    esp_light_sleep_start();                                    // Start light sleep and wake after timer ends
-    
-    syncTime();
-    time(&now);
-    localtime_r(&now, timeinfo);
-    second = timeinfo->tm_sec;
-    ESP_LOGI("SLEEP", "Woke up at %02d:%02d:%02d", timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
+}
 
-    uint32_t cause = esp_sleep_get_wakeup_causes();
-    if (cause == ESP_SLEEP_WAKEUP_TIMER) {
-        ESP_LOGI("SLEEP", "Woke up from timer");
+static void lightSleep(int64_t ms){
+    ESP_LOGI("SLEEP", "sleep time: %lld ms", static_cast<long long>(ms));
+    //modemLightSleep(next, true);                              // Set modem to light sleep (might need modem for time)
+    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(ms) * 1000ULL));
+    esp_err_t err = esp_light_sleep_start();                    // Start light sleep and wake after timer ends
+    if (err != ESP_OK) {
+        // Not fatal: waitForNextMinute() still waits for the modem clock.
+        ESP_LOGW("SLEEP", "light sleep refused: %s", esp_err_to_name(err));
     }
-    //vTaskDelay(pdMS_TO_TICKS(next * 1000));
+}
+
+// Blocks until the minute after the one on the display has started, as told
+// by the modem's network clock. Returns as soon as possible after the minute
+// boundary, and never before it, so the caller can redraw the time.
+static void waitForNextMinute(){
+    const int64_t target = static_cast<int64_t>(shownMinute + 1) * 60;   // Unix seconds
+
+    // Light sleep would freeze the panel mid-update, so only sleep once it is idle.
+    int64_t untilWake = target * 1000 - WAKE_EARLY_MS - nowMs();
+    bool idle = displayWaitIdle(untilWake > 0 ? static_cast<uint32_t>(untilWake) : 0);
+    if (!idle) {
+        rebootIfDisplayStuck();
+    }
+    untilWake = target * 1000 - WAKE_EARLY_MS - nowMs();
+    if (idle && untilWake >= MIN_SLEEP_MS) {
+        lightSleep(untilWake);
+    }
+
+    while (true) {
+        int64_t untilTick = target * 1000 - nowMs();
+        if (untilTick > WAKE_EARLY_MS) {
+            vTaskDelay(pdMS_TO_TICKS(untilTick - WAKE_EARLY_MS));
+        }
+        ClockSync result = syncTimeAt(target, WAKE_EARLY_MS + TICK_TIMEOUT_MS);
+        if (result == ClockSync::Reached) {
+            return;
+        }
+        if (result == ClockSync::NoAnswer && nowMs() >= target * 1000) {
+            // Modem not answering: fall back to the ESP clock, last set from the modem.
+            ESP_LOGW("CLOCK", "modem clock unavailable, using the ESP clock for this minute");
+            return;
+        }
+        // Behind: the ESP clock was ahead and has been pulled back; wait again.
+    }
+}
+
+static void logBuses(){
+    for (int i = 0; i < array.size(); i++){
+        ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
+    }
+}
+
+static void fetchData(){
+    getData(array);
+    array.sort();
+    logBuses();
+
+    time_t now = time(nullptr);
+    struct tm timeinfo;
+    localtime_r(&now, &timeinfo);
+    getTime(hour, day, &timeinfo);
+    if (day == "Sunday") {
+                            // Temporary Solution for run time on Sunday
+        dataCounter = 1440;   // 24 Hours
+        //esp_deep_sleep(86400000000);  // Deep Sleep for 24 hours
+    } else if (hour < 4 || hour > 22) {
+                            // Temporary Solution for run time outside of bus transit operation
+        dataCounter = 360;   // 6 Hours
+        //esp_deep_sleep(21600000000);  // Deep Sleep for 6 hours
+    } else if (array.getETA(0) >= 15) {
+        dataCounter = 10;     // 10 Minutes
+    } else if (array.getETA(0) >= 10) {
+        dataCounter = 3;     // 3 Minutes
+    } else if (array.getETA(0) >= 5) {
+        dataCounter = 2;     // 2 Minutes
+    } else if (array.getETA(0) >= 0) {
+        dataCounter = 1;      // 1 Minute
+    } else {
+        ESP_LOGI("RESULT", "NO ARRIVING BUS DETECTED");
+        dataCounter = 1;    // No bus detected
+    }
+    updateDisplay();        // Display Update on Data Received
+    getTimeStamp(timeStamp, &timeinfo);
+    fileWrite(timeStamp);
+    fileWrite(array);
+    fileWrite(receiveDataUsage());
+    counter = 0;
 }
 
 extern "C" void app_main(void)
 {
+    // Local time zone before anything reads local time.
+    setenv("TZ", "CST6CDT", 1);
+    tzset();
+
     //Display Initialization
     initArduino();      // TEST: Arduino core is needed by the display library
-    displayDemo();
-    powerSetup();
+    displayInit();
+    powerSetup();       // charger: safe settings first, then the thermistor reading
+    updateTemperature();    // before the first draw, so the refresh mode matches the temperature
+    displayMessage("CONNECTING");
 
-    //Modem Code
+    //Modem Code (also sets the clock from network time; no board is drawn before this)
     if(!modemSetup()) {
         displayMessage("CONNECTION FAILED. RESTARTING");
         displayPowerOff();
         esp_restart();
-    } 
+    }
 
-    SDInitialize();
+    if (SDInitialize()) {
+        powerSetLogSink(sdLogSink);     // from here on the power log also goes to the SD card
+    }
 
-    time_t now;
-    time(&now);
-    struct tm * timeinfo;
-    timeinfo = localtime(&now);
+    fetchData();
 
-    //Running Logic
+    //Running Logic: one pass per minute, starting right after the minute changes
     while(true) {
+        waitForNextMinute();
+        counter += 1;
+
+        // Redraw at once so the time is never left on the old minute, even on
+        // minutes that fetch (the fetch takes 10+ seconds).
+        array.update();
+        logBuses();
+        updateDisplay();
+
+        // Charger checks and log, after the minute's redraw so they never delay it.
+        powerLog();
+        updateTemperature();
+
         if (counter >= dataCounter){
-            getData(array);
-            array.sort();
-            for (int i = 0; i < array.size(); i++){
-                ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
-            }
-            getTime(hour, day, timeinfo);
-            if (day == "Sunday") {
-                                    // Temporary Solution for run time on Sunday
-                dataCounter = 1440;   // 24 Hours
-                //esp_deep_sleep(86400000000);  // Deep Sleep for 24 hours
-            } else if (hour < 4 || hour > 22) {
-                                    // Temporary Solution for run time outside of bus transit operation
-                dataCounter = 360;   // 6 Hours
-                //esp_deep_sleep(21600000000);  // Deep Sleep for 6 hours
-            } else if (array.getETA(0) >= 15) {
-                dataCounter = 10;     // 10 Minutes
-            } else if (array.getETA(0) >= 10) {
-                dataCounter = 3;     // 3 Minutes
-            } else if (array.getETA(0) >= 5) {
-                dataCounter = 2;     // 2 Minutes
-            } else if (array.getETA(0) >= 0) {
-                dataCounter = 1;      // 1 Minute
-            } else {  
-                ESP_LOGI("RESULT", "NO ARRIVING BUS DETECTED");
-                dataCounter = 1;    // No bus detected
-            }
-            updateDisplay();        // Display Update on Data Received
-            getTimeStamp(timeStamp, timeinfo);
-            fileWrite(timeStamp);
-            fileWrite(array);
-            fileWrite(receiveDataUsage());
-            fileRead();
-            counter = 0;
-        } else {
-            array.update();
-            for (int i = 0; i < array.size(); i++){
-                ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
-            }
-            updateDisplay();
+            fetchData();
         }
 
-        if (displayWaitIdle(nextMinute(timeinfo) * 10000)){
-            lightSleep(timeinfo);            // Set ESP32 to light sleep
-        } else {
-            if (!displayIsHealthy()) {
-                ESP_LOGE("display", "panel stuck, rebooting");
-                SDClose();
-                displayPowerOff();
-                esp_restart();
-            }
-        }
-        //lightSleep(timeinfo);            // Set ESP32 to light sleep
         ESP_LOGI("MAIN", "Counter: %d, Data Counter: %d", counter, dataCounter);
-        getTimeStamp(timeStamp, timeinfo);
-        ESP_LOGI("MAIN", "Time Stamp: %s", timeStamp.c_str());
-        counter += 1;
+        logTimeStamp();
     }
     SDClose();
     displayPowerOff();

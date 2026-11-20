@@ -1,94 +1,93 @@
-// LTC4015 charger bring-up test for the walter-link board — revision 5.
+// powerLog.cpp - LTC4015 battery charger on the walter-link board.
+// See powerLog.h for what this does. Built from the charger bring-up test
+// (rev5, 2026-11-12); the serial-monitor commands, the rise-time test and the
+// fixed-chemistry bench override were removed for field use.
 //
-// Build/flash:   pio run -e charger_test -t upload -t monitor
-//
-// REQUIRES the Li-ion PROGRAMMABLE jumpers: CHEM1 = L, CHEM0 = L (CELLS stay H L L).
-//   In the fixed chemistries (e.g. Li-ion 4.2 V fixed, CHEM = H H) the LTC4015 treats
-//   its charger setting registers (0x1A-0x2E) as read-only and ignores writes, so the
-//   charge current cannot be lowered from 8 A and C/x termination cannot be enabled.
-//   Li-ion programmable still cannot charge above 4.2 V/cell.
-//
-// rev5 (2026-11-12):
-//   - With JEITA on (default) the charge current comes from ICHARGE_JEITA_2..6, not
-//     ICHARGE_TARGET, so the current is written into every JEITA region.
-//   - If the settings can't be applied and verified (wrong jumpers, read errors), the
-//     charger is HELD SUSPENDED so it never charges at the 8 A default. It is released
-//     automatically once the settings verify.
-//
-// rev4 (2026-11-12): ready to charge a real cell.
-//   - Sets a LOW charge current at start-up (default 1.0 A) and re-checks it every
-//     2 s. The LTC4015 forgets it (back to its 8 A default with R14 = 4 mOhm)
-//     whenever the chip loses power, so this re-applies it automatically.
-//   - Turns on C/x termination at 10 % of the charge current, so a charge ends when
-//     the current tapers off instead of running the full 4 h constant-voltage timer.
-//     (The chip's default C/x threshold is 0.8 A, which would end a 1 A charge almost
-//     immediately, so the threshold is set to match the charge current.)
-//   - Reads the NTC and prints the thermistor temperature.
-//   - Safety monitor: SUSPENDS the charger if VBAT > 4.25 V, IBAT is well above the
-//     setting, or the NTC reads above 45 C or below 0 C. It stays suspended (latched)
-//     until you type 'g'.
-// rev3: software I2C at ~10 kHz that waits for each line to rise (weak 45.3k pull-ups).
-// rev1/rev2 used hardware Wire; register reads failed at 100 kHz because of slow edges.
+// REQUIRES the Li-ion PROGRAMMABLE jumpers: CHEM1 = L, CHEM0 = L. In the fixed
+// chemistries the LTC4015 treats its charger setting registers (0x1A-0x2E) as
+// read-only, so the charge current cannot be lowered from 8 A. If the jumpers
+// are wrong the charger is held suspended and the log says why.
 //
 // Wiring (traced from walter-link.kicad_sch / battery_charger.kicad_sch):
-//   Walter IO1  -> I2C_BUSPOW -> LTC4015 DVCC (IC1 pin 3) + pull-ups R1/R2 (45.3k)
-//   Walter IO2  -> I2C_SDA    -> LTC4015 SDA  (IC1 pin 5)
-//   Walter IO42 -> I2C_SCL    -> LTC4015 SCL  (IC1 pin 4)
-//   Walter GND  -> board GND  (required, even when the Walter runs from USB)
+//   Walter IO1  -> I2C_BUSPOW -> LTC4015 DVCC + pull-ups R1/R2 (45.3k)
+//   Walter IO2  -> I2C_SDA,  Walter IO42 -> I2C_SCL
 //   RSNSB = R14 = 4 mOhm, RSNSI = R13 = 3 mOhm.
 //
-// Commands (serial monitor):
-//   +  / -   raise / lower the charge current by 0.25 A (0.25 .. 2.50 A)
-//   g        clear a safety alarm and resume charging
-//   s        toggle suspend_charger by hand
-//   d        full register dump
-//   m        toggle force_meas_sys_on (telemetry when running on battery only)
-//   r        repeat the rise-time measurement
-//   h        help
-// Everything written here lives in the chip's RAM and resets when it loses power.
+// Safety layers, in order of independence from this firmware:
+//   1. The LTC4015 itself pauses charging when the thermistor is outside
+//      JEITA_T1..T6 (region 1 or 7). JEITA_T1 is set to COLD_STOP_C here; if the
+//      chip resets it falls back to its default of about 0 C. An open thermistor
+//      reads as very cold, a shorted one as very hot: both pause charging.
+//   2. suspend_charger, set by this firmware, stays set in the chip while the
+//      ESP32 sleeps. It is set when the temperature is outside the window (with
+//      hysteresis), when there is no valid reading, when the settings cannot be
+//      applied, and on a voltage/current alarm.
+//   3. Voltage and current alarms latch until the next reboot.
+// Everything written lives in the chip's RAM and resets when it loses power;
+// powerLog() re-applies it within a minute.
+
+#include "powerLog.h"
 
 #include <Arduino.h>
 #include <math.h>
+#include <stdarg.h>
+#include <string>
+#include <time.h>
 #include "driver/gpio.h"
+#include "esp_log.h"
 
-// ---- Charge settings ------------------------------------------------------------
-static float g_chargeA                = 1.00f;  // start-up charge current
-static const float CHARGE_MIN_A       = 0.25f;
-static const float CHARGE_MAX_A       = 2.50f;  // firmware ceiling (0.5C for a 5000 mAh cell)
-static const float CHARGE_STEP_A      = 0.25f;  // one register step with R14 = 4 mOhm
-static const float TERM_FRACTION      = 0.10f;  // C/x termination at 10 % of charge current
+static const char* TAG = "POWER";
 
-// ---- Bench override for the FIXED chemistry jumpers -----------------------------
-// true = allow charging with CHEM = H H (Li-ion 4.2 V fixed). The chip then ignores the
-// charge-current setting (it aims for 8 A) and C/x termination is off (charge ends on
-// the 4 h CV timer). ONLY safe on a current-limited bench supply: the supply limit is
-// what limits the charge current. Never use this with a solar panel or unlimited supply.
-static const bool  ALLOW_FIXED_CHEM_ON_BENCH = true;
-static const float FIXED_IBAT_ALARM_A        = 2.0f;  // safety trip in fixed mode
-static bool g_fixedChem = false;
+// ---- Safe charge settings ---------------------------------------------------------
+static const int   EXPECTED_CELLS  = 1;       // anything else is a jumper error: hold suspended
+static const float CHARGE_A        = 1.00f;   // JEITA regions 3, 4 (10..45 C); 0.2C for a 5000 mAh cell
+static const float CHARGE_COOL_A   = 0.50f;   // region 2 (COLD_STOP_C..10 C): half current when cool
+static const float CHARGE_WARM_A   = 0.50f;   // regions 5, 6 (45..60 C); firmware suspends above HOT_STOP_C anyway
+static const float VCHARGE_V       = 4.10f;   // per cell, regions 2..4 (cell max is 4.20 V; 4.10 V for margin and life)
+static const float VCHARGE_WARM_V  = 4.00f;   // per cell, regions 5, 6
+static const float TERM_FRACTION   = 0.10f;   // C/x termination at 10 % of the charge current
 
-// ---- Safety limits (firmware suspends the charger if exceeded) ------------------
-static const float SAFE_VBAT_MAX_V    = 4.25f;
-static const float SAFE_TEMP_MAX_C    = 45.0f;  // typical Li-ion charge limit
-static const float SAFE_TEMP_MIN_C    = 0.0f;
+// ---- Temperature window (board thermistor) ------------------------------------------
+// The thermistor is on the board, not on the cell, and the charger warms the
+// board while charging, so the cold limit has a margin above 0 C.
+static const float COLD_STOP_C     = 5.0f;    // charging stops below this (firmware and chip JEITA_T1)
+static const float COLD_RESUME_C   = 10.0f;   // and resumes only at or above this (the cell warms slower than the board)
+static const float HOT_STOP_C      = 45.0f;   // charging stops above this
+static const float HOT_RESUME_C    = 40.0f;   // and resumes only at or below this
+static const int   RESUME_CONFIRM_LOGS = 15;  // charging resumes only after this many in-window readings in a row (minutes)
 
-// ---- NTC (CHECK these against your board and thermistor) -------------------------
-static const float R_NTCBIAS          = 10000.0f;  // resistor from NTCBIAS to NTC on the board
-static const float NTC_R25            = 10000.0f;  // thermistor resistance at 25 C
-static const float NTC_BETA           = 3435.0f;   // thermistor B value (B25/85) from its datasheet
-static const float NTC_FULL_SCALE     = 21845.0f;  // NTC_RATIO = 21845 * Rntc / (Rntc + Rbias)
+// ---- Electrical limits (latched until reboot) ----------------------------------------
+static const float SAFE_VBAT_MAX_V = 4.25f;   // per cell
+static const float IBAT_TRIP_A     = CHARGE_A * 1.3f + 0.1f;
+static const int   ALARM_CONFIRM_READS = 3;   // a limit must be exceeded on this many reads in a row
+static const int   ALARM_RETRY_LOGS = 60;     // an alarm is retried after this many minutes...
+static const int   ALARM_MAX_TRIPS  = 3;      // ...until it has tripped this often; then it latches until reboot
 
-// ---- Board pins / constants -------------------------------------------------------
+// ---- Lost charger ------------------------------------------------------------------------
+static const int   LOST_AFTER_FAILS = 3;      // minutes of failed reads before the charger counts as lost
+static const int   NOT_FOUND_WARN_LOGS = 60;  // repeat the "not answering" warning this often (minutes)
+
+// ---- NTC (CHECK these against the board and thermistor datasheet) --------------------
+static const float R_NTCBIAS       = 10000.0f;  // resistor from NTCBIAS to NTC on the board
+static const float NTC_R25         = 10000.0f;  // thermistor resistance at 25 C
+static const float NTC_BETA        = 3435.0f;   // thermistor B value (B25/85) from its datasheet
+static const float NTC_FULL_SCALE  = 21845.0f;  // NTC_RATIO = 21845 * Rntc / (Rntc + Rbias)
+
+// ---- Measurement system --------------------------------------------------------------
+// With no input power the LTC4015 stops measuring to save battery; it is turned on
+// briefly for each reading.
+static const uint32_t MEAS_WAIT_MS = 1000;      // max wait for MEAS_SYS_VALID after forcing it on
+static const int      DUMP_EVERY_N_LOGS = 60;   // full settings dump this often (powerLog() is once a minute)
+
+// ---- Board pins / constants ----------------------------------------------------------
 static const gpio_num_t PIN_I2C_PWR = GPIO_NUM_1;
 static const gpio_num_t PIN_SDA     = GPIO_NUM_2;
 static const gpio_num_t PIN_SCL     = GPIO_NUM_42;
-static const uint32_t   HALF_US     = 50;      // half bit period -> ~10 kHz
+static const uint32_t   HALF_US     = 50;      // half bit period -> ~10 kHz (weak 45.3k pull-ups)
 static const uint32_t   STRETCH_US  = 2000;    // max wait for a line to go high
 
 static const float RSNSB_OHM = 0.004f;  // R14
 static const float RSNSI_OHM = 0.003f;  // R13
-static const float R_EXT_PULLUP = 45300.0f;   // R1/R2
-static const float R_INT_PULLUP = 45000.0f;   // ESP32-S3 internal pull-up, nominal
 
 // ---- LTC4015 ----------------------------------------------------------------------
 static const uint8_t LTC4015_ADDR = 0x68;
@@ -102,6 +101,14 @@ enum : uint8_t {
     REG_C_OVER_X_THRESHOLD  = 0x1C,
     REG_MAX_CV_TIME         = 0x1D,
     REG_MAX_CHARGE_TIME     = 0x1E,
+    REG_JEITA_T1            = 0x1F,
+    REG_JEITA_T2            = 0x20,
+    REG_JEITA_T3            = 0x21,
+    REG_JEITA_T4            = 0x22,
+    REG_JEITA_T5            = 0x23,
+    REG_JEITA_T6            = 0x24,
+    REG_VCHARGE_JEITA_6_5   = 0x25,   // bits 9:5 region 6, 4:0 region 5
+    REG_VCHARGE_JEITA_4_3_2 = 0x26,   // bits 14:10 region 4, 9:5 region 3, 4:0 region 2
     REG_ICHARGE_JEITA_6_5   = 0x27,   // bits 9:5 region 6, 4:0 region 5
     REG_ICHARGE_JEITA_4_3_2 = 0x28,   // bits 14:10 region 4, 9:5 region 3, 4:0 region 2
     REG_CHARGER_CONFIG_BITS = 0x29,
@@ -111,6 +118,9 @@ enum : uint8_t {
     REG_EQUALIZE_TIMER      = 0x33,
     REG_CHARGER_STATE       = 0x34,
     REG_CHARGE_STATUS       = 0x35,
+    REG_LIMIT_ALERTS        = 0x36,
+    REG_CHARGER_STATE_ALERTS = 0x37,
+    REG_CHARGE_STATUS_ALERTS = 0x38,
     REG_SYSTEM_STATUS       = 0x39,
     REG_VBAT                = 0x3A,
     REG_VIN                 = 0x3B,
@@ -119,35 +129,116 @@ enum : uint8_t {
     REG_IIN                 = 0x3E,
     REG_DIE_TEMP            = 0x3F,
     REG_NTC_RATIO           = 0x40,
+    REG_BSR                 = 0x41,
     REG_JEITA_REGION        = 0x42,
     REG_CHEM_CELLS          = 0x43,
     REG_ICHARGE_DAC         = 0x44,
     REG_VCHARGE_DAC         = 0x45,
     REG_IIN_LIMIT_DAC       = 0x46,
+    REG_VBAT_FILT           = 0x47,
+    REG_ICHARGE_BSR         = 0x48,
     REG_MEAS_SYS_VALID      = 0x4A,
+};
+
+// Every setting register, for the full dump (datasheet register map).
+struct RegName { uint8_t reg; const char* name; };
+static const RegName SETTING_REGS[] = {
+    {0x01, "VBAT_LO_ALERT_LIMIT"},   {0x02, "VBAT_HI_ALERT_LIMIT"},
+    {0x03, "VIN_LO_ALERT_LIMIT"},    {0x04, "VIN_HI_ALERT_LIMIT"},
+    {0x05, "VSYS_LO_ALERT_LIMIT"},   {0x06, "VSYS_HI_ALERT_LIMIT"},
+    {0x07, "IIN_HI_ALERT_LIMIT"},    {0x08, "IBAT_LO_ALERT_LIMIT"},
+    {0x09, "DIE_TEMP_HI_ALERT_LIMIT"}, {0x0A, "BSR_HI_ALERT_LIMIT"},
+    {0x0B, "NTC_RATIO_HI_ALERT_LIMIT"}, {0x0C, "NTC_RATIO_LO_ALERT_LIMIT"},
+    {0x0D, "EN_LIMIT_ALERTS"},       {0x0E, "EN_CHARGER_STATE_ALERTS"},
+    {0x0F, "EN_CHARGE_STATUS_ALERTS"}, {0x10, "QCOUNT_LO_ALERT_LIMIT"},
+    {0x11, "QCOUNT_HI_ALERT_LIMIT"}, {0x12, "QCOUNT_PRESCALE_FACTOR"},
+    {0x13, "QCOUNT"},                {0x14, "CONFIG_BITS"},
+    {0x15, "IIN_LIMIT_SETTING"},     {0x16, "VIN_UVCL_SETTING"},
+    {0x19, "ARM_SHIP_MODE"},         {0x1A, "ICHARGE_TARGET"},
+    {0x1B, "VCHARGE_SETTING"},       {0x1C, "C_OVER_X_THRESHOLD"},
+    {0x1D, "MAX_CV_TIME"},           {0x1E, "MAX_CHARGE_TIME"},
+    {0x1F, "JEITA_T1"},              {0x20, "JEITA_T2"},
+    {0x21, "JEITA_T3"},              {0x22, "JEITA_T4"},
+    {0x23, "JEITA_T5"},              {0x24, "JEITA_T6"},
+    {0x25, "VCHARGE_JEITA_6_5"},     {0x26, "VCHARGE_JEITA_4_3_2"},
+    {0x27, "ICHARGE_JEITA_6_5"},     {0x28, "ICHARGE_JEITA_4_3_2"},
+    {0x29, "CHARGER_CONFIG_BITS"},   {0x2A, "VABSORB_DELTA"},
+    {0x2B, "MAX_ABSORB_TIME"},       {0x2C, "VEQUALIZE_DELTA"},
+    {0x2D, "EQUALIZE_TIME"},         {0x2E, "LIFEPO4_RECHARGE_THRESHOLD"},
+};
+static const RegName STATUS_REGS[] = {
+    {0x30, "MAX_CHARGE_TIMER"}, {0x31, "CV_TIMER"}, {0x32, "ABSORB_TIMER"},
+    {0x33, "EQUALIZE_TIMER"},   {0x34, "CHARGER_STATE"}, {0x35, "CHARGE_STATUS"},
+    {0x36, "LIMIT_ALERTS"},     {0x37, "CHARGER_STATE_ALERTS"}, {0x38, "CHARGE_STATUS_ALERTS"},
+    {0x39, "SYSTEM_STATUS"},    {0x41, "BSR"}, {0x42, "JEITA_REGION"},
+    {0x43, "CHEM_CELLS"},       {0x44, "ICHARGE_DAC"}, {0x45, "VCHARGE_DAC"},
+    {0x46, "IIN_LIMIT_DAC"},    {0x47, "VBAT_FILT"}, {0x48, "ICHARGE_BSR"},
+    {0x4A, "MEAS_SYS_VALID"},
 };
 
 static const uint16_t CFG_SUSPEND_CHARGER   = 1u << 8;
 static const uint16_t CFG_FORCE_MEAS_SYS_ON = 1u << 4;
 static const uint16_t CCFG_EN_JEITA         = 1u << 0;
 static const uint16_t CCFG_EN_C_OVER_X_TERM = 1u << 2;
+static const uint16_t SYS_CELL_COUNT_ERR    = 1u << 8;
+static const uint16_t SYS_CHARGER_ENABLED   = 1u << 13;
 
-static const float VBAT_LSB_LI  = 192.264e-6f;
+static const float VBAT_LSB_LI  = 192.264e-6f;   // per cell
 static const float VBAT_LSB_PB  = 128.176e-6f;
 static const float VIN_LSB      = 1.648e-3f;
 static const float ISENSE_LSB_V = 1.46487e-6f;
 
-// ---- Software (bit-banged) I2C, open-drain --------------------------------------------
-static bool g_pullupsInternal = true;
+// ---- Log output: ESP log always, SD card through the sink ----------------------------
+static PowerLogSink g_sink = nullptr;
+static std::string  g_sdBuf;
 
+static void logLine(esp_log_level_t level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static void logLine(esp_log_level_t level, const char* fmt, ...)
+{
+    char line[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    ESP_LOG_LEVEL(level, TAG, "%s", line);
+    if (g_sink) {
+        if (level == ESP_LOG_ERROR) g_sdBuf += "!! ";
+        else if (level == ESP_LOG_WARN) g_sdBuf += "! ";
+        g_sdBuf += line;
+        g_sdBuf += '\n';
+    }
+}
+
+// Writes the buffered lines to the SD card in one go, under a time stamp.
+static void flushSd()
+{
+    if (!g_sink || g_sdBuf.empty()) {
+        g_sdBuf.clear();
+        return;
+    }
+    time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    char head[48];
+    strftime(head, sizeof(head), "---- POWER %Y-%m-%d %H:%M:%S ----\n", &t);
+    std::string out = head + g_sdBuf;
+    if (out.back() == '\n') out.pop_back();
+    if (!g_sink(out.c_str())) {
+        ESP_LOGW(TAG, "power log not written to SD");
+    }
+    g_sdBuf.clear();
+}
+
+// ---- Software (bit-banged) I2C, open-drain --------------------------------------------
+// ~10 kHz and waits for each line to rise: the 45.3k pull-ups are too weak for hardware I2C.
 static void lineMode(gpio_num_t p) {
     gpio_reset_pin(p);
     gpio_set_direction(p, GPIO_MODE_INPUT_OUTPUT_OD);  // level 1 = release, 0 = pull low
-    gpio_set_pull_mode(p, g_pullupsInternal ? GPIO_PULLUP_ONLY : GPIO_FLOATING);
+    gpio_set_pull_mode(p, GPIO_PULLUP_ONLY);           // internal pull-up in parallel with R1/R2
     gpio_set_level(p, 1);
 }
 
-static inline void wait() { delayMicroseconds(HALF_US); }
+static inline void halfBit() { delayMicroseconds(HALF_US); }
 static inline void sdaLow()  { gpio_set_level(PIN_SDA, 0); }
 static inline void sdaRel()  { gpio_set_level(PIN_SDA, 1); }
 static inline void sclLow()  { gpio_set_level(PIN_SCL, 0); }
@@ -155,7 +246,7 @@ static inline int  sdaRead() { return gpio_get_level(PIN_SDA); }
 
 static bool g_busError = false;
 
-// Release SCL and wait until it really reads high (handles slow edges + stretching).
+// Release SCL and wait until it really reads high (slow edges + clock stretching).
 static void sclRel() {
     gpio_set_level(PIN_SCL, 1);
     uint32_t t0 = micros();
@@ -165,18 +256,18 @@ static void sclRel() {
 }
 
 static void i2cStart() {           // also used as repeated start
-    sdaRel(); wait(); sclRel(); wait();
-    sdaLow(); wait(); sclLow(); wait();
+    sdaRel(); halfBit(); sclRel(); halfBit();
+    sdaLow(); halfBit(); sclLow(); halfBit();
 }
 static void i2cStop() {
-    sdaLow(); wait(); sclRel(); wait(); sdaRel(); wait();
+    sdaLow(); halfBit(); sclRel(); halfBit(); sdaRel(); halfBit();
 }
 static void writeBit(int b) {
     if (b) sdaRel(); else sdaLow();
-    wait(); sclRel(); wait(); sclLow();
+    halfBit(); sclRel(); halfBit(); sclLow();
 }
 static int readBit() {
-    sdaRel(); wait(); sclRel();
+    sdaRel(); halfBit(); sclRel();
     delayMicroseconds(HALF_US / 2);
     int b = sdaRead();
     delayMicroseconds(HALF_US / 2);
@@ -195,11 +286,11 @@ static uint8_t readByte(bool ack) {
 }
 static void busRecover() {
     sdaRel();
-    for (int i = 0; i < 9 && !sdaRead(); ++i) { sclLow(); wait(); sclRel(); wait(); }
+    for (int i = 0; i < 9 && !sdaRead(); ++i) { sclLow(); halfBit(); sclRel(); halfBit(); }
     i2cStop();
 }
 
-// Failure counters by phase, so we can see WHERE transfers fail.
+// Failure counters by phase, so the log shows WHERE transfers fail.
 static uint32_t nackAddrW = 0, nackReg = 0, nackAddrR = 0, nackData = 0, nBusErr = 0, nOk = 0;
 
 static bool probe() {
@@ -238,11 +329,16 @@ static bool writeWordOnce(uint8_t reg, uint16_t v) {
 }
 
 static bool g_readFail = false;
+static bool g_failFast = false;   // set while reading telemetry: after one failed read, skip the rest
 
 // Plain read with retries (for telemetry, which changes between reads).
 static uint16_t rd(uint8_t reg) {
+    if (g_failFast && g_readFail) return 0;
     uint16_t v;
-    for (int i = 0; i < 4; ++i) if (readWordOnce(reg, v)) return v;
+    for (int i = 0; i < 4; ++i) {
+        if (readWordOnce(reg, v)) return v;
+        delay(1);   // yield: a stuck bus must not starve other tasks
+    }
     g_readFail = true;
     return 0;
 }
@@ -269,57 +365,14 @@ static bool writeAndVerify(uint8_t reg, uint16_t val, uint16_t mask = 0xFFFF) {
     return false;
 }
 
-// ---- Rise-time measurement ----------------------------------------------------------
-// Pulls the line low, releases it, and counts CPU cycles until the ESP32 reads it
-// high (ESP32 input-high threshold is ~0.75 x 3.3 V).
-static float measureRiseUs(gpio_num_t p) {
-    const uint32_t mhz = getCpuFrequencyMhz();
-    uint32_t best = UINT32_MAX;
-    for (int i = 0; i < 25; ++i) {
-        gpio_set_level(p, 0);
-        delayMicroseconds(30);
-        noInterrupts();
-        uint32_t t0 = ESP.getCycleCount();
-        gpio_set_level(p, 1);
-        uint32_t dt = 0;
-        while (!gpio_get_level(p)) {
-            dt = ESP.getCycleCount() - t0;
-            if (dt > 500u * mhz) break;   // 500 us timeout
-        }
-        dt = ESP.getCycleCount() - t0;
-        interrupts();
-        if (dt < best) best = dt;
-        delayMicroseconds(30);
-    }
-    return best / (float)mhz;
-}
-
-static void riseReport() {
-    Serial.println("\n---- SDA/SCL rise time (release -> reads HIGH, ~75% of 3.3 V) ----");
-    Serial.println("For 100 kHz I2C this should be under ~1.6 us. Pulling SDA low and");
-    Serial.println("releasing it with SCL high looks like START/STOP to the LTC4015; that's harmless.");
-    bool saved = g_pullupsInternal;
-    for (int pass = 0; pass < 2; ++pass) {
-        g_pullupsInternal = (pass == 1);
-        lineMode(PIN_SDA);
-        lineMode(PIN_SCL);
-        delay(2);
-        float r = g_pullupsInternal ? (R_EXT_PULLUP * R_INT_PULLUP) / (R_EXT_PULLUP + R_INT_PULLUP)
-                                    : R_EXT_PULLUP;
-        float tSda = measureRiseUs(PIN_SDA);
-        float tScl = measureRiseUs(PIN_SCL);
-        // t(0->75%) = RC * ln(4)
-        Serial.printf("  %-34s SDA %6.2f us (~%4.0f pF)   SCL %6.2f us (~%4.0f pF)\n",
-                      g_pullupsInternal ? "R1/R2 + ESP32 internal (~22.6k):" : "R1/R2 45.3k only:",
-                      tSda, tSda * 1e-6f / (r * 1.386f) * 1e12f,
-                      tScl, tScl * 1e-6f / (r * 1.386f) * 1e12f);
-    }
-    Serial.println("  (pF = bus capacitance implied by that rise time; >200 us or huge pF means a line");
-    Serial.println("   isn't pulling up properly: check R1/R2 values and that IO1 is really high.)");
-    Serial.println("----------------------------------------------------------------\n");
-    g_pullupsInternal = saved;
-    lineMode(PIN_SDA);
-    lineMode(PIN_SCL);
+// Sets or clears bits in CONFIG_BITS, leaving the others. Verified.
+static bool setConfigBits(uint16_t mask, bool on) {
+    bool s;
+    uint16_t cfg = rdStable(REG_CONFIG_BITS, s);
+    if (!s) return false;
+    uint16_t want = on ? (uint16_t)(cfg | mask) : (uint16_t)(cfg & ~mask);
+    if (want == cfg) return true;
+    return writeAndVerify(REG_CONFIG_BITS, want);
 }
 
 // ---- Decoding -------------------------------------------------------------------------
@@ -327,26 +380,29 @@ struct Chem { const char *name; bool lifepo4; bool leadAcid; bool programmable; 
 
 static Chem decodeChem(uint8_t c) {
     switch (c) {
-        case 0: return {"Li-ion, programmable (VCHARGE_SETTING)", false, false, true};
+        case 0: return {"Li-ion, programmable", false, false, true};
         case 1: return {"Li-ion, fixed 4.2 V/cell", false, false, false};
         case 2: return {"Li-ion, fixed 4.1 V/cell", false, false, false};
         case 3: return {"Li-ion, fixed 4.0 V/cell", false, false, false};
-        case 4: return {"LiFePO4, programmable (VCHARGE_SETTING)", true, false, true};
-        case 5: return {"LiFePO4, fixed fast charge (3.8 absorb / 3.6 V/cell)", true, false, false};
-        case 6: return {"LiFePO4, fixed standard (3.6 V/cell)", true, false, false};
-        case 7: return {"LEAD-ACID, fixed (2.2 CV / 2.4 absorb / 2.6 equalize V/cell)", false, true, false};
+        case 4: return {"LiFePO4, programmable", true, false, true};
+        case 5: return {"LiFePO4, fixed fast charge", true, false, false};
+        case 6: return {"LiFePO4, fixed standard", true, false, false};
+        case 7: return {"LEAD-ACID, fixed", false, true, false};
         case 8: return {"LEAD-ACID, programmable", false, true, true};
         default: return {"UNKNOWN chemistry code", false, false, false};
     }
 }
 
-static float vchargePerCell(const Chem &ch, uint16_t code) {
-    if (ch.leadAcid) return 2.0f + (code & 0x3F) / 105.0f;
-    if (ch.lifepo4)  return 3.4125f + (code & 0x1F) / 80.0f;
-    return 3.8125f + (code & 0x1F) / 80.0f;
+// Li-ion: V/cell = 3.8125 + code / 80 (code 0..31).
+static float vchargeLiIon(uint16_t code) { return 3.8125f + (code & 0x1F) / 80.0f; }
+static uint16_t vchargeLiIonCode(float v) {
+    long code = lroundf((v - 3.8125f) * 80.0f);
+    if (code < 0) code = 0;
+    if (code > 31) code = 31;
+    return (uint16_t)code;
 }
 
-// Charge current <-> ICHARGE_TARGET code: I = (code + 1) * 1 mV / RSNSB.
+// Charge current <-> code: I = (code + 1) * 1 mV / RSNSB.
 static uint16_t ichargeCode(float amps) {
     long code = lroundf(amps * RSNSB_OHM / 1e-3f) - 1;
     if (code < 0) code = 0;
@@ -359,6 +415,8 @@ static float ichargeAmps(uint16_t code) { return ((code & 0x1F) + 1) * 1e-3f / R
 static uint16_t cOverXCode(float amps) { return (uint16_t)lroundf(amps * RSNSB_OHM / ISENSE_LSB_V); }
 static float cOverXAmps(uint16_t code) { return code * ISENSE_LSB_V / RSNSB_OHM; }
 
+static float iinLimitAmps(uint16_t code) { return ((code & 0x3F) + 1) * 0.5e-3f / RSNSI_OHM; }
+
 // Thermistor temperature from NTC_RATIO. Returns NAN and sets *status if open/shorted.
 static float ntcTempC(uint16_t ratioCode, const char **status) {
     float r = ratioCode / NTC_FULL_SCALE;
@@ -370,17 +428,33 @@ static float ntcTempC(uint16_t ratioCode, const char **status) {
     return 1.0f / invT - 273.15f;
 }
 
-static void printBits(uint16_t v, const char *const names[16]) {
-    bool any = false;
-    for (int b = 15; b >= 0; --b)
-        if ((v & (1u << b)) && names[b]) { Serial.printf(" %s", names[b]); any = true; }
-    if (!any) Serial.print(" (none)");
+// NTC_RATIO code for a temperature (inverse of ntcTempC).
+static uint16_t ntcRatioFor(float tC) {
+    float rntc = NTC_R25 * expf(NTC_BETA * (1.0f / (tC + 273.15f) - 1.0f / 298.15f));
+    return (uint16_t)lroundf(NTC_FULL_SCALE * rntc / (rntc + R_NTCBIAS));
+}
+
+static float ntcRatioToC(uint16_t code) {
+    const char* st;
+    float t = ntcTempC(code, &st);
+    return st ? NAN : t;
+}
+
+static void bitNames(char* out, size_t n, uint16_t v, const char *const names[16]) {
+    size_t len = 0;
+    out[0] = '\0';
+    for (int b = 15; b >= 0; --b) {
+        if ((v & (1u << b)) && names[b] && len < n) {
+            len += snprintf(out + len, n - len, "%s%s", len ? " " : "", names[b]);
+        }
+    }
+    if (len == 0) snprintf(out, n, "(none)");
 }
 
 static const char *const CHARGER_STATE_BITS[16] = {
     "bat_short_fault", "bat_missing_fault", "max_charge_time_fault", "c_over_x_term",
     "timer_term", "ntc_pause", "cc_cv_charge", "precharge",
-    "CHARGER_SUSPENDED", "absorb_charge", "equalize_charge", nullptr,
+    "charger_suspended", "absorb_charge", "equalize_charge", nullptr,
     nullptr, nullptr, nullptr, nullptr};
 static const char *const CHARGE_STATUS_BITS[16] = {
     "const_voltage", "const_current", "iin_limit_active", "vin_uvcl_active",
@@ -397,351 +471,444 @@ static const char *const CONFIG_BITS_NAMES[16] = {
     "suspend_charger", nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr};
 
-static void printStats() {
-    Serial.printf("I2C stats: ok=%lu  NACK addr-write=%lu  NACK register=%lu  NACK addr-read=%lu  "
-                  "NACK write-data=%lu  bus-stuck=%lu\n",
-                  (unsigned long)nOk, (unsigned long)nackAddrW, (unsigned long)nackReg,
-                  (unsigned long)nackAddrR, (unsigned long)nackData, (unsigned long)nBusErr);
+// ---- State ------------------------------------------------------------------------------
+static bool        g_chargerFound = false;
+static bool        g_settingsHold = false;      // settings not verified: charger held suspended
+static const char* g_holdWhy = "";
+static bool        g_alarm = false;             // electrical alarm (retried, see ALARM_RETRY_LOGS)
+static int         g_alarmTrips = 0;
+static int         g_alarmAge = 0;              // minutes since the alarm tripped
+static char        g_alarmWhy[96] = "";
+static bool        g_tempBlock = true;          // outside the temperature window, or no valid reading
+static char        g_tempWhy[64] = "no thermistor reading yet";
+static int         g_suspendState = -1;         // last suspend state written: -1 unknown, 0 charging allowed, 1 suspended
+static bool        g_tempValid = false;
+static float       g_tempC = NAN;
+static int         g_logCount = 0;
+static int         g_sinceChangedDump = 1 << 30;   // minutes since a dump caused by re-applied settings
+static int         g_inWindowCount = 0;         // in-window readings in a row while blocked
+static int         g_failCount = 0;             // minutes in a row with failed telemetry
+static int         g_notFoundAge = 0;
+
+struct Telemetry {
+    bool ok;            // all reads succeeded
+    bool fresh;         // MEAS_SYS_VALID was set
+    uint8_t chem, cells;
+    float vbatCell, vin, vsys, ibat, iin, dieC;
+    uint16_t ntcRaw;
+    const char* ntcStatus;  // nullptr = valid
+    float ntcC;
+    uint16_t chargerState, chargeStatus, systemStatus, jeitaRegion, idac, vdac;
+};
+
+// Reads all telemetry. Turns the measurement system on for the reading if the chip
+// had it off (no input power), and back off afterwards.
+static void readTelemetry(Telemetry& t) {
+    g_readFail = false;
+    g_failFast = true;
+    t = {};
+    uint16_t valid = rd(REG_MEAS_SYS_VALID);
+    bool forced = false;
+    if (!g_readFail && !(valid & 1)) {
+        forced = setConfigBits(CFG_FORCE_MEAS_SYS_ON, true);
+        uint32_t t0 = millis();
+        while (forced && millis() - t0 < MEAS_WAIT_MS) {
+            delay(20);
+            valid = rd(REG_MEAS_SYS_VALID);
+            if (valid & 1) break;
+        }
+    }
+
+    uint16_t cc = rd(REG_CHEM_CELLS);
+    t.chem  = (cc >> 8) & 0x0F;
+    t.cells = cc & 0x0F;
+    Chem chem = decodeChem(t.chem);
+    int16_t vbat = (int16_t)rd(REG_VBAT), vin = (int16_t)rd(REG_VIN), vsys = (int16_t)rd(REG_VSYS);
+    int16_t ibat = (int16_t)rd(REG_IBAT), iin = (int16_t)rd(REG_IIN), tdie = (int16_t)rd(REG_DIE_TEMP);
+    t.ntcRaw       = rd(REG_NTC_RATIO);
+    t.idac         = rd(REG_ICHARGE_DAC);
+    t.vdac         = rd(REG_VCHARGE_DAC);
+    t.chargerState = rd(REG_CHARGER_STATE);
+    t.chargeStatus = rd(REG_CHARGE_STATUS);
+    t.systemStatus = rd(REG_SYSTEM_STATUS);
+    t.jeitaRegion  = rd(REG_JEITA_REGION);
+    t.ok = !g_readFail;
+    t.fresh = (valid & 1) != 0;
+    g_failFast = false;
+
+    if (forced && !setConfigBits(CFG_FORCE_MEAS_SYS_ON, false)) {
+        logLine(ESP_LOG_WARN, "could not turn force_meas_sys_on back off (extra battery drain)");
+    }
+
+    t.vbatCell = vbat * (chem.leadAcid ? VBAT_LSB_PB : VBAT_LSB_LI);
+    t.vin  = vin * VIN_LSB;
+    t.vsys = vsys * VIN_LSB;
+    t.ibat = ibat * ISENSE_LSB_V / RSNSB_OHM;
+    t.iin  = iin * ISENSE_LSB_V / RSNSI_OHM;
+    t.dieC = (tdie - 12010) / 45.6f;
+    t.ntcC = ntcTempC(t.ntcRaw, &t.ntcStatus);
 }
 
-// ---- Charge settings + safety ----------------------------------------------------------
-static bool g_alarm = false;   // latched by the safety monitor, cleared with 'g'
+// ---- Charge settings ---------------------------------------------------------------------
+struct Setting { uint8_t reg; uint16_t want; uint16_t mask; const char* name; };
 
-// Applies charge current, C/x threshold, and C/x + JEITA enable. Only writes what differs.
-// verbose = print even if nothing changed (start-up and +/- commands).
-static bool applyChargeSettings(bool verbose) {
+static const char* holdReason(const char* why) { g_holdWhy = why; return why; }
+
+// Applies the safe settings, writing only what differs. Returns true if every setting
+// verified. `changed` is set if anything had to be written (the chip lost them).
+static bool applyChargeSettings(bool& changed) {
+    changed = false;
     g_readFail = false;
-    bool s0, s1, s2, s3, s4;
+    bool s;
 
-    // Settings can only be written in Li-ion programmable (chemistry code 0).
-    uint16_t cc = rdStable(REG_CHEM_CELLS, s0);
-    if (!s0) {
-        if (verbose) Serial.println("!! could not read CHEM_CELLS reliably; nothing written.");
-        return false;
-    }
+    uint16_t cc = rdStable(REG_CHEM_CELLS, s);
+    if (!s) { holdReason("could not read CHEM_CELLS"); return false; }
     const uint8_t chemC = (cc >> 8) & 0x0F;
-    g_fixedChem = (chemC == 1);
-    if (g_fixedChem && ALLOW_FIXED_CHEM_ON_BENCH) {
-        static bool warnedBench = false;
-        if (verbose || !warnedBench) {
-            Serial.printf("** BENCH MODE: Li-ion 4.2 V FIXED. Charge-current setting is ignored (chip aims for 8 A),\n"
-                          "** C/x termination is off. The BENCH SUPPLY LIMIT is the only current limit.\n"
-                          "** Firmware safety cut-off is active: VBAT > %.2f V, IBAT > %.1f A, NTC > %.0f C or < %.0f C.\n",
-                          SAFE_VBAT_MAX_V, FIXED_IBAT_ALARM_A, SAFE_TEMP_MAX_C, SAFE_TEMP_MIN_C);
-            warnedBench = true;
-        }
-        return true;   // nothing writable; don't hold the charger
-    }
+    const uint8_t cells = cc & 0x0F;
     if (chemC != 0) {
-        static bool warned = false;
-        if (verbose || !warned) {
-            Serial.printf("!! Chemistry is '%s'. The LTC4015 ignores charge-setting writes in fixed\n"
-                          "!! chemistries, so the current stays at 8 A. Re-jumper CHEM1 = L, CHEM0 = L\n"
-                          "!! (Li-ion programmable), then power-cycle the board.\n", decodeChem(chemC).name);
-            warned = true;
+        holdReason("chemistry jumpers are not Li-ion programmable (CHEM1 = L, CHEM0 = L)");
+        return false;
+    }
+    if (cells != EXPECTED_CELLS) {
+        holdReason("cell count jumpers do not match EXPECTED_CELLS");
+        return false;
+    }
+    uint16_t sys = rdStable(REG_SYSTEM_STATUS, s);
+    if (!s) { holdReason("could not read SYSTEM_STATUS"); return false; }
+    if (sys & SYS_CELL_COUNT_ERR) { holdReason("CELL_COUNT_ERR: invalid CELLS jumpers"); return false; }
+
+    // Cold pause threshold in the chip. It must stay colder than JEITA_T2
+    // (a larger NTC ratio means colder), or the JEITA regions would be out of order.
+    const uint16_t wantT1 = ntcRatioFor(COLD_STOP_C);
+    uint16_t t2 = rdStable(REG_JEITA_T2, s);
+    if (!s) { holdReason("could not read JEITA_T2"); return false; }
+    if (wantT1 <= t2) { holdReason("JEITA_T2 is colder than COLD_STOP_C"); return false; }
+
+    const uint16_t iCode     = ichargeCode(CHARGE_A);
+    const uint16_t iCoolCode = ichargeCode(CHARGE_COOL_A);
+    const uint16_t iWarmCode = ichargeCode(CHARGE_WARM_A);
+    const uint16_t vCode     = vchargeLiIonCode(VCHARGE_V);
+    const uint16_t vWarmCode = vchargeLiIonCode(VCHARGE_WARM_V);
+
+    const Setting settings[] = {
+        {REG_VCHARGE_JEITA_4_3_2, (uint16_t)((vCode << 10) | (vCode << 5) | vCode), 0x7FFF, "VCHARGE_JEITA_4_3_2"},
+        {REG_VCHARGE_JEITA_6_5,   (uint16_t)((vWarmCode << 5) | vWarmCode),       0x03FF, "VCHARGE_JEITA_6_5"},
+        {REG_VCHARGE_SETTING,     vCode,                                          0x001F, "VCHARGE_SETTING"},
+        {REG_ICHARGE_JEITA_4_3_2, (uint16_t)((iCode << 10) | (iCode << 5) | iCoolCode), 0x7FFF, "ICHARGE_JEITA_4_3_2"},
+        {REG_ICHARGE_JEITA_6_5,   (uint16_t)((iWarmCode << 5) | iWarmCode),       0x03FF, "ICHARGE_JEITA_6_5"},
+        {REG_ICHARGE_TARGET,      iCode,                                          0x001F, "ICHARGE_TARGET"},
+        {REG_C_OVER_X_THRESHOLD,  cOverXCode(ichargeAmps(iCode) * TERM_FRACTION), 0xFFFF, "C_OVER_X_THRESHOLD"},
+        {REG_JEITA_T1,            wantT1,                                         0xFFFF, "JEITA_T1"},
+        // en_jeita = 1, en_lead_acid_temp_comp = 0, en_c_over_x_term = 1
+        {REG_CHARGER_CONFIG_BITS, (uint16_t)(CCFG_EN_JEITA | CCFG_EN_C_OVER_X_TERM), 0x0007, "CHARGER_CONFIG_BITS"},
+    };
+
+    bool ok = true;
+    for (const Setting& st : settings) {
+        uint16_t cur = rdStable(st.reg, s);
+        if (!s) { holdReason("could not read a charge setting"); ok = false; continue; }
+        if ((cur & st.mask) == (st.want & st.mask)) continue;
+        changed = true;
+        if (writeAndVerify(st.reg, (uint16_t)((cur & ~st.mask) | (st.want & st.mask)), st.mask)) {
+            logLine(ESP_LOG_INFO, "set %s: 0x%04X -> 0x%04X", st.name, cur, (uint16_t)((cur & ~st.mask) | (st.want & st.mask)));
+        } else {
+            bool rs;
+            uint16_t rb = rdStable(st.reg, rs);
+            logLine(ESP_LOG_ERROR, "could not set %s to 0x%04X (reads 0x%04X%s)", st.name, st.want, rb,
+                    rs ? "" : ", read failed");
+            holdReason("a charge setting did not verify");
+            ok = false;
         }
-        return false;
     }
-
-    const uint16_t code  = ichargeCode(g_chargeA);
-    const uint16_t wantJ65  = (uint16_t)((code << 5) | code);                 // regions 6, 5
-    const uint16_t wantJ432 = (uint16_t)((code << 10) | (code << 5) | code);  // regions 4, 3, 2
-    const uint16_t wantT = cOverXCode(ichargeAmps(code) * TERM_FRACTION);
-    uint16_t curJ65  = rdStable(REG_ICHARGE_JEITA_6_5, s1);
-    uint16_t curJ432 = rdStable(REG_ICHARGE_JEITA_4_3_2, s2);
-    uint16_t curT    = rdStable(REG_C_OVER_X_THRESHOLD, s3);
-    uint16_t curC    = rdStable(REG_CHARGER_CONFIG_BITS, s4);
-    if (!(s1 && s2 && s3 && s4)) {
-        if (verbose) Serial.println("!! could not read charge settings reliably; nothing written.");
-        return false;
-    }
-    const uint16_t wantC = (curC & 0x0007) | CCFG_EN_C_OVER_X_TERM | CCFG_EN_JEITA;
-
-    bool changed = false, ok = true;
-    if ((curJ65 & 0x03FF) != wantJ65)   { changed = true; if (!writeAndVerify(REG_ICHARGE_JEITA_6_5, wantJ65, 0x03FF)) ok = false; }
-    if ((curJ432 & 0x7FFF) != wantJ432) { changed = true; if (!writeAndVerify(REG_ICHARGE_JEITA_4_3_2, wantJ432, 0x7FFF)) ok = false; }
-    if (curT != wantT)                  { changed = true; if (!writeAndVerify(REG_C_OVER_X_THRESHOLD, wantT)) ok = false; }
-    if ((curC & 0x0007) != wantC)       { changed = true; if (!writeAndVerify(REG_CHARGER_CONFIG_BITS, wantC, 0x0007)) ok = false; }
-    const uint16_t wantI = code;
-    if (changed) writeWordOnce(REG_ICHARGE_TARGET, wantI);  // JEITA overrides this; written for consistency
-
-    if (changed && !verbose)
-        Serial.println("!! charge settings had reset (did the LTC4015 lose power?). Re-applying:");
-    if (changed || verbose)
-        Serial.printf(">> charge settings %s: charge current %.2f A (ICHARGE_TARGET %u), "
-                      "stop at %.3f A (C/x on), JEITA on\n",
-                      ok ? "OK" : "WRITE FAILED", ichargeAmps(wantI), wantI, cOverXAmps(wantT));
     return ok;
 }
 
-static bool setSuspend(bool on) {
+// ---- Logging --------------------------------------------------------------------------------
+static void fullDump(const char* why) {
+    g_readFail = false;
     bool s;
-    g_readFail = false;
-    uint16_t cfg = rdStable(REG_CONFIG_BITS, s);
-    if (!s) return false;
-    uint16_t want = on ? (uint16_t)(cfg | CFG_SUSPEND_CHARGER) : (uint16_t)(cfg & ~CFG_SUSPEND_CHARGER);
-    if (want == cfg) return true;
-    return writeAndVerify(REG_CONFIG_BITS, want);
-}
+    char bits[160];
 
-static void tripAlarm(const char *why) {
-    bool wasAlarm = g_alarm;
-    g_alarm = true;
-    bool ok = setSuspend(true);
-    if (!wasAlarm) {
-        Serial.println("\n##################################################################");
-        Serial.printf ("## SAFETY ALARM: %s\n", why);
-        Serial.printf ("## Charger %s. Check the cell before typing 'g' to resume.\n",
-                       ok ? "SUSPENDED" : "SUSPEND FAILED - REMOVE INPUT POWER NOW");
-        Serial.println("##################################################################\n");
+    logLine(ESP_LOG_INFO, "==== LTC4015 settings (%s) ====", why);
+    uint16_t regs[0x30] = {};
+    for (const RegName& r : SETTING_REGS) {
+        uint16_t v = rdStable(r.reg, s);
+        regs[r.reg] = v;
+        logLine(ESP_LOG_INFO, "0x%02X %-26s 0x%04X%s", r.reg, r.name, v, s ? "" : "  [READ FAILED]");
     }
-}
 
-static void safetyCheck(float vbat, float ibat, float tC, const char *ntcStatus) {
-    char why[96];
-    const float iSet = ichargeAmps(ichargeCode(g_chargeA));
-    const float iTrip = g_fixedChem ? FIXED_IBAT_ALARM_A : iSet * 1.3f + 0.1f;
-    if (vbat > SAFE_VBAT_MAX_V)
-        snprintf(why, sizeof why, "VBAT %.3f V is above %.2f V", vbat, SAFE_VBAT_MAX_V);
-    else if (ibat > iTrip)
-        snprintf(why, sizeof why, "IBAT %.2f A is above the %.2f A trip", ibat, iTrip);
-    else if (!ntcStatus && tC > SAFE_TEMP_MAX_C)
-        snprintf(why, sizeof why, "NTC %.1f C is above %.0f C", tC, SAFE_TEMP_MAX_C);
-    else if (!ntcStatus && tC < SAFE_TEMP_MIN_C)
-        snprintf(why, sizeof why, "NTC %.1f C is below %.0f C", tC, SAFE_TEMP_MIN_C);
-    else
-        return;
-    tripAlarm(why);
-}
-
-// Applies the settings; if they can't be verified, holds the charger suspended so it can
-// never run at the 8 A default. Releases the hold once the settings verify.
-static bool g_settingsHold = false;
-
-static void enforceSettings(bool verbose) {
-    bool ok = applyChargeSettings(verbose);
-    if (!ok) {
-        bool held = setSuspend(true);
-        if (!g_settingsHold || verbose)
-            Serial.printf("!! Charger %s until the charge settings apply.\n",
-                          held ? "HELD SUSPENDED" : "COULD NOT BE SUSPENDED - do not connect a cell");
-        g_settingsHold = true;
-    } else if (g_settingsHold) {
-        g_settingsHold = false;
-        if (!g_alarm) {
-            bool rel = setSuspend(false);
-            Serial.printf(">> settings verified, charger %s\n", rel ? "released" : "release FAILED");
-        }
-    }
-}
-
-// ---- Reports -------------------------------------------------------------------------------
-static void fullDump() {
-    g_readFail = false;
-    bool st1, st2, st3, st4, st5, st6;
-    uint16_t sys  = rdStable(REG_SYSTEM_STATUS, st1);
-    uint16_t cc   = rdStable(REG_CHEM_CELLS, st2);
-    uint16_t cst  = rdStable(REG_CHARGER_STATE, st3);
-    uint16_t cs   = rdStable(REG_CHARGE_STATUS, st4);
-    uint16_t cfg  = rdStable(REG_CONFIG_BITS, st5);
-    uint16_t ccfg = rdStable(REG_CHARGER_CONFIG_BITS, st6);
+    uint16_t cc = rdStable(REG_CHEM_CELLS, s);
     uint8_t chemC = (cc >> 8) & 0x0F, cells = cc & 0x0F;
     Chem chem = decodeChem(chemC);
-    const char *U = " [UNSTABLE READ]";
+    logLine(ESP_LOG_INFO, "chemistry %u = %s, cells = %u", chemC, chem.name, cells);
 
-    Serial.println("\n================ LTC4015 FULL DUMP ================");
-    Serial.printf("CHEM_CELLS     0x%04X%s -> chemistry %u = %s\n", cc, st2 ? "" : U, chemC, chem.name);
-    Serial.printf("                         cells = %u\n", cells);
-    Serial.printf("SYSTEM_STATUS  0x%04X%s ->", sys, st1 ? "" : U); printBits(sys, SYSTEM_STATUS_BITS); Serial.println();
-    Serial.printf("CHARGER_STATE  0x%04X%s ->", cst, st3 ? "" : U); printBits(cst, CHARGER_STATE_BITS); Serial.println();
-    Serial.printf("CHARGE_STATUS  0x%04X%s ->", cs, st4 ? "" : U); printBits(cs, CHARGE_STATUS_BITS); Serial.println();
-    Serial.printf("CONFIG_BITS    0x%04X%s ->", cfg, st5 ? "" : U); printBits(cfg, CONFIG_BITS_NAMES); Serial.println();
-    Serial.printf("CHARGER_CONFIG 0x%04X%s -> en_jeita=%u en_lead_acid_temp_comp=%u en_c_over_x_term=%u\n",
-                  ccfg, st6 ? "" : U, ccfg & 1, (ccfg >> 1) & 1, (ccfg >> 2) & 1);
+    if (!chem.leadAcid && !chem.lifepo4) {
+        uint16_t v432 = regs[REG_VCHARGE_JEITA_4_3_2], v65 = regs[REG_VCHARGE_JEITA_6_5];
+        logLine(ESP_LOG_INFO, "charge voltage per cell, JEITA regions 2..6: %.4f %.4f %.4f %.4f %.4f V (VCHARGE_SETTING %.4f V)",
+                vchargeLiIon(v432 & 0x1F), vchargeLiIon((v432 >> 5) & 0x1F), vchargeLiIon((v432 >> 10) & 0x1F),
+                vchargeLiIon(v65 & 0x1F), vchargeLiIon((v65 >> 5) & 0x1F), vchargeLiIon(regs[REG_VCHARGE_SETTING]));
+    }
+    uint16_t i432 = regs[REG_ICHARGE_JEITA_4_3_2], i65 = regs[REG_ICHARGE_JEITA_6_5];
+    logLine(ESP_LOG_INFO, "charge current, JEITA regions 2..6: %.2f %.2f %.2f %.2f %.2f A (ICHARGE_TARGET %.2f A)",
+            ichargeAmps(i432 & 0x1F), ichargeAmps((i432 >> 5) & 0x1F), ichargeAmps((i432 >> 10) & 0x1F),
+            ichargeAmps(i65 & 0x1F), ichargeAmps((i65 >> 5) & 0x1F), ichargeAmps(regs[REG_ICHARGE_TARGET]));
+    logLine(ESP_LOG_INFO, "JEITA_T1..T6: %.1f %.1f %.1f %.1f %.1f %.1f C (charging pauses below T1 and above T6)",
+            ntcRatioToC(regs[REG_JEITA_T1]), ntcRatioToC(regs[REG_JEITA_T2]), ntcRatioToC(regs[REG_JEITA_T3]),
+            ntcRatioToC(regs[REG_JEITA_T4]), ntcRatioToC(regs[REG_JEITA_T5]), ntcRatioToC(regs[REG_JEITA_T6]));
+    uint16_t ccfg = regs[REG_CHARGER_CONFIG_BITS];
+    logLine(ESP_LOG_INFO, "CHARGER_CONFIG: en_jeita=%u en_lead_acid_temp_comp=%u en_c_over_x_term=%u, C/x stops at %.3f A",
+            ccfg & 1, (ccfg >> 1) & 1, (ccfg >> 2) & 1, cOverXAmps(regs[REG_C_OVER_X_THRESHOLD]));
+    logLine(ESP_LOG_INFO, "input current limit %.2f A, MAX_CV_TIME %u s, MAX_CHARGE_TIME %u s",
+            iinLimitAmps(regs[REG_IIN_LIMIT_SETTING]), regs[REG_MAX_CV_TIME], regs[REG_MAX_CHARGE_TIME]);
+    bitNames(bits, sizeof(bits), regs[REG_CONFIG_BITS], CONFIG_BITS_NAMES);
+    logLine(ESP_LOG_INFO, "CONFIG_BITS: %s", bits);
 
-    if (sys & (1u << 8))
-        Serial.println("  !! CELL_COUNT_ERR: CELLS0/1/2 jumpers are an invalid combination -> charger is held SUSPENDED.");
-    if (!(sys & (1u << 13)))
-        Serial.println("  !! charger_enabled = 0: the LTC4015 is NOT charging the battery right now.");
+    logLine(ESP_LOG_INFO, "---- LTC4015 status ----");
+    uint16_t st[0x50] = {};
+    for (const RegName& r : STATUS_REGS) {
+        uint16_t v = rd(r.reg);
+        st[r.reg] = v;
+        logLine(ESP_LOG_INFO, "0x%02X %-26s 0x%04X", r.reg, r.name, v);
+    }
+    bitNames(bits, sizeof(bits), st[REG_SYSTEM_STATUS], SYSTEM_STATUS_BITS);
+    logLine(ESP_LOG_INFO, "SYSTEM_STATUS: %s", bits);
+    bitNames(bits, sizeof(bits), st[REG_CHARGER_STATE], CHARGER_STATE_BITS);
+    logLine(ESP_LOG_INFO, "CHARGER_STATE: %s", bits);
+    bitNames(bits, sizeof(bits), st[REG_CHARGE_STATUS], CHARGE_STATUS_BITS);
+    logLine(ESP_LOG_INFO, "CHARGE_STATUS: %s", bits);
+    logLine(ESP_LOG_INFO, "actual targets: %.4f V/cell, %.2f A, input limit %.2f A",
+            vchargeLiIon(st[REG_VCHARGE_DAC]), ichargeAmps(st[REG_ICHARGE_DAC]), iinLimitAmps(st[REG_IIN_LIMIT_DAC]));
 
-    bool s;
-    uint16_t vset = rdStable(REG_VCHARGE_SETTING, s);
-    uint16_t vdac = rdStable(REG_VCHARGE_DAC, s);
-    Serial.printf("VCHARGE_SETTING 0x%04X -> %.4f V/cell x %u = %.3f V%s\n", vset, vchargePerCell(chem, vset),
-                  cells, vchargePerCell(chem, vset) * cells, chem.programmable ? "" : "  (ignored: fixed chemistry)");
-    Serial.printf("VCHARGE_DAC     0x%04X -> %.4f V/cell x %u = %.3f V   <- ACTUAL charge target\n",
-                  vdac, vchargePerCell(chem, vdac), cells, vchargePerCell(chem, vdac) * cells);
-    if (chem.leadAcid)
-        Serial.println("  !! Lead-acid mode: absorb/equalize go up to 2.6 V/cell. Wrong for a lithium pack.");
-
-    uint16_t iset = rdStable(REG_ICHARGE_TARGET, s);
-    uint16_t idac = rdStable(REG_ICHARGE_DAC, s);
-    Serial.printf("ICHARGE_TARGET  0x%04X -> %.2f A    ICHARGE_DAC 0x%04X -> %.2f A (actual limit)\n",
-                  iset, ichargeAmps(iset), idac, ichargeAmps(idac));
-    uint16_t ilim = rdStable(REG_IIN_LIMIT_SETTING, s);
-    uint16_t idl  = rdStable(REG_IIN_LIMIT_DAC, s);
-    Serial.printf("IIN_LIMIT_SET   0x%04X -> %.2f A    IIN_LIMIT_DAC 0x%04X -> %.2f A\n",
-                  ilim, ((ilim & 0x3F) + 1) * 0.5e-3f / RSNSI_OHM, idl, ((idl & 0x3F) + 1) * 0.5e-3f / RSNSI_OHM);
-    uint16_t cox = rdStable(REG_C_OVER_X_THRESHOLD, s);
-    Serial.printf("VIN_UVCL_SET    0x%04X   C_OVER_X_THR 0x%04X -> stops at %.3f A\n",
-                  rdStable(REG_VIN_UVCL_SETTING, s), cox, cOverXAmps(cox));
-    Serial.printf("MAX_CV_TIME %u s  MAX_CHARGE_TIME %u s  | timers: charge %u, CV %u, absorb %u, equalize %u s\n",
-                  rdStable(REG_MAX_CV_TIME, s), rdStable(REG_MAX_CHARGE_TIME, s), rd(REG_MAX_CHARGE_TIMER),
-                  rd(REG_CV_TIMER), rd(REG_ABSORB_TIMER), rd(REG_EQUALIZE_TIMER));
-    uint16_t ntc = rd(REG_NTC_RATIO);
-    const char *ntcStatus;
-    float tC = ntcTempC(ntc, &ntcStatus);
-    if (ntcStatus) Serial.printf("JEITA_REGION %u   NTC_RATIO %u -> thermistor %s\n", rd(REG_JEITA_REGION), ntc, ntcStatus);
-    else           Serial.printf("JEITA_REGION %u   NTC_RATIO %u -> thermistor %.1f C\n", rd(REG_JEITA_REGION), ntc, tC);
-    uint16_t j65 = rdStable(REG_ICHARGE_JEITA_6_5, s), j432 = rdStable(REG_ICHARGE_JEITA_4_3_2, s);
-    Serial.printf("ICHARGE_JEITA regions 2..6: %.2f %.2f %.2f %.2f %.2f A\n",
-                  ichargeAmps(j432 & 0x1F), ichargeAmps((j432 >> 5) & 0x1F), ichargeAmps((j432 >> 10) & 0x1F),
-                  ichargeAmps(j65 & 0x1F), ichargeAmps((j65 >> 5) & 0x1F));
-    Serial.printf("Firmware: charge current %.2f A, settings %s, safety alarm %s\n",
-                  ichargeAmps(ichargeCode(g_chargeA)),
-                  g_settingsHold ? "NOT APPLIED (charger held suspended)" : "applied",
-                  g_alarm ? "LATCHED (type 'g' to clear)" : "clear");
-    if (g_readFail) Serial.println("!! Some reads failed or were unstable (marked above / shown as 0).");
-    printStats();
-    Serial.println("===================================================\n");
+    logLine(ESP_LOG_INFO, "firmware: settings %s, temperature %s, alarm %s",
+            g_settingsHold ? g_holdWhy : "applied",
+            g_tempBlock ? g_tempWhy : "in charge window",
+            g_alarm ? g_alarmWhy : "clear");
+    logLine(ESP_LOG_INFO, "firmware limits: charge %.1f..%.1f C (resume %.1f..%.1f C), VBAT max %.2f V/cell, IBAT trip %.2f A",
+            COLD_STOP_C, HOT_STOP_C, COLD_RESUME_C, HOT_RESUME_C, SAFE_VBAT_MAX_V, IBAT_TRIP_A);
+    logLine(ESP_LOG_INFO, "I2C: ok=%lu nack addr-w=%lu reg=%lu addr-r=%lu data=%lu bus-stuck=%lu%s",
+            (unsigned long)nOk, (unsigned long)nackAddrW, (unsigned long)nackReg, (unsigned long)nackAddrR,
+            (unsigned long)nackData, (unsigned long)nBusErr, g_readFail ? "  (some reads failed above)" : "");
+    logLine(ESP_LOG_INFO, "==============================");
 }
 
-static void telemetryLine() {
-    g_readFail = false;
-    uint16_t valid = rd(REG_MEAS_SYS_VALID);
-    uint16_t cc    = rd(REG_CHEM_CELLS);
-    Chem chem = decodeChem((cc >> 8) & 0x0F);
-    uint8_t cells = cc & 0x0F;
-    float lsb = chem.leadAcid ? VBAT_LSB_PB : VBAT_LSB_LI;
-    int16_t vbat = (int16_t)rd(REG_VBAT), vin = (int16_t)rd(REG_VIN), vsys = (int16_t)rd(REG_VSYS);
-    int16_t ibat = (int16_t)rd(REG_IBAT), iin = (int16_t)rd(REG_IIN), tdie = (int16_t)rd(REG_DIE_TEMP);
-    uint16_t ntc = rd(REG_NTC_RATIO), idac = rd(REG_ICHARGE_DAC);
-    uint16_t vdac = rd(REG_VCHARGE_DAC), st = rd(REG_CHARGER_STATE), cs = rd(REG_CHARGE_STATUS);
-    if (g_readFail) { Serial.print("(telemetry skipped: I2C read failed) "); printStats(); return; }
-
-    const float vPack = vbat * lsb * cells;
-    const float iBat  = ibat * ISENSE_LSB_V / RSNSB_OHM;
-    const char *ntcStatus;
-    const float tC = ntcTempC(ntc, &ntcStatus);
+static void telemetryLine(const Telemetry& t) {
+    if (!t.ok) {
+        logLine(ESP_LOG_WARN, "telemetry read failed (I2C)");
+        return;
+    }
     char ntcStr[16];
-    if (ntcStatus) snprintf(ntcStr, sizeof ntcStr, "%s", ntcStatus);
-    else           snprintf(ntcStr, sizeof ntcStr, "%.1fC", tC);
-
-    Serial.printf("VIN %5.2fV  VSYS %5.2fV  VBAT %5.3fV  IBAT %+6.3fA (set %.2fA, chip %.2fA)  IIN %+6.3fA  "
-                  "NTC %s  die %4.1fC  target %.3fV |",
-                  vin * VIN_LSB, vsys * VIN_LSB, vPack, iBat, ichargeAmps(ichargeCode(g_chargeA)), ichargeAmps(idac),
-                  iin * ISENSE_LSB_V / RSNSI_OHM, ntcStr, (tdie - 12010) / 45.6f,
-                  vchargePerCell(chem, vdac) * cells);
-    printBits(st, CHARGER_STATE_BITS);
-    Serial.print(" /");
-    printBits(cs, CHARGE_STATUS_BITS);
-    if (g_alarm) Serial.print("   [ALARM LATCHED]");
-    if (!(valid & 1)) { Serial.println("   [STALE: measurement system off - type 'm']"); return; }
-    Serial.println();
-
-    safetyCheck(vPack, iBat, tC, ntcStatus);
+    if (t.ntcStatus) snprintf(ntcStr, sizeof ntcStr, "%s", t.ntcStatus);
+    else             snprintf(ntcStr, sizeof ntcStr, "%.1fC", t.ntcC);
+    char st[160], cs[80];
+    bitNames(st, sizeof(st), t.chargerState, CHARGER_STATE_BITS);
+    bitNames(cs, sizeof(cs), t.chargeStatus, CHARGE_STATUS_BITS);
+    logLine(ESP_LOG_INFO,
+            "VIN %.2fV VSYS %.2fV VBAT %.3fV/cell IBAT %+.3fA IIN %+.3fA NTC %s die %.1fC JEITA %u "
+            "target %.3fV %.2fA | %s / %s | %s%s",
+            t.vin, t.vsys, t.vbatCell, t.ibat, t.iin, ntcStr, t.dieC, t.jeitaRegion,
+            vchargeLiIon(t.vdac), ichargeAmps(t.idac), st, cs,
+            g_suspendState == 0 ? "charging allowed" : (g_suspendState == 1 ? "charging suspended" : "charger state UNKNOWN"),
+            t.fresh ? "" : " [STALE: measurement system off]");
 }
 
-static void toggleConfigBit(uint16_t mask, const char *name) {
-    bool s;
+// ---- Safety ---------------------------------------------------------------------------------
+static void updateTemperature(const Telemetry& t) {
+    if (!t.ok || !t.fresh || t.ntcStatus) {
+        g_tempValid = false;
+        g_inWindowCount = 0;
+        if (!g_tempBlock) logLine(ESP_LOG_WARN, "no valid thermistor reading: suspending charging");
+        g_tempBlock = true;
+        snprintf(g_tempWhy, sizeof(g_tempWhy), "no valid thermistor reading (%s)",
+                 !t.ok ? "I2C" : (!t.fresh ? "stale" : t.ntcStatus));
+        return;
+    }
+    g_tempValid = true;
+    g_tempC = t.ntcC;
+
+    if (g_tempBlock) {
+        if (t.ntcC >= COLD_RESUME_C && t.ntcC <= HOT_RESUME_C) {
+            // Only after several minutes in the window, so a cold cell has time to warm with the board.
+            if (++g_inWindowCount >= RESUME_CONFIRM_LOGS) {
+                g_tempBlock = false;
+                g_inWindowCount = 0;
+                logLine(ESP_LOG_INFO, "thermistor %.1f C has been inside the charge window for %d readings",
+                        t.ntcC, RESUME_CONFIRM_LOGS);
+            } else {
+                snprintf(g_tempWhy, sizeof(g_tempWhy), "waiting: %.1f C in window, %d/%d readings",
+                         t.ntcC, g_inWindowCount, RESUME_CONFIRM_LOGS);
+            }
+        } else if (t.ntcC < COLD_RESUME_C) {
+            g_inWindowCount = 0;
+            snprintf(g_tempWhy, sizeof(g_tempWhy), "too cold (%.1f C, resumes at %.1f C)", t.ntcC, COLD_RESUME_C);
+        } else {
+            g_inWindowCount = 0;
+            snprintf(g_tempWhy, sizeof(g_tempWhy), "too hot (%.1f C, resumes at %.1f C)", t.ntcC, HOT_RESUME_C);
+        }
+    } else if (t.ntcC < COLD_STOP_C) {
+        g_tempBlock = true;
+        snprintf(g_tempWhy, sizeof(g_tempWhy), "too cold (%.1f C, resumes at %.1f C)", t.ntcC, COLD_RESUME_C);
+        logLine(ESP_LOG_WARN, "thermistor %.1f C is below %.1f C: suspending charging", t.ntcC, COLD_STOP_C);
+    } else if (t.ntcC > HOT_STOP_C) {
+        g_tempBlock = true;
+        snprintf(g_tempWhy, sizeof(g_tempWhy), "too hot (%.1f C, resumes at %.1f C)", t.ntcC, HOT_RESUME_C);
+        logLine(ESP_LOG_WARN, "thermistor %.1f C is above %.1f C: suspending charging", t.ntcC, HOT_STOP_C);
+    }
+}
+
+// A limit counts only if it is exceeded on several reads in a row (not one noisy sample).
+static bool confirmAbove(uint8_t reg, float scale, float limit) {
+    for (int i = 0; i < ALARM_CONFIRM_READS; ++i) {
+        g_readFail = false;
+        float v = (int16_t)rd(reg) * scale;
+        if (g_readFail || v <= limit) return false;
+        delay(50);
+    }
+    return true;
+}
+
+static void checkElectrical(const Telemetry& t) {
+    if (g_alarm || !t.ok || !t.fresh) return;
+    if (t.chem != 0) return;   // VBAT scale below is Li-ion; other chemistries are held anyway
+    if (t.vbatCell > SAFE_VBAT_MAX_V && confirmAbove(REG_VBAT, VBAT_LSB_LI, SAFE_VBAT_MAX_V)) {
+        snprintf(g_alarmWhy, sizeof(g_alarmWhy), "VBAT %.3f V/cell above %.2f V", t.vbatCell, SAFE_VBAT_MAX_V);
+    } else if (t.ibat > IBAT_TRIP_A && confirmAbove(REG_IBAT, ISENSE_LSB_V / RSNSB_OHM, IBAT_TRIP_A)) {
+        snprintf(g_alarmWhy, sizeof(g_alarmWhy), "IBAT %.2f A above %.2f A", t.ibat, IBAT_TRIP_A);
+    } else {
+        return;
+    }
+    g_alarm = true;
+    g_alarmAge = 0;
+    ++g_alarmTrips;
+    if (g_alarmTrips >= ALARM_MAX_TRIPS) {
+        logLine(ESP_LOG_ERROR, "SAFETY ALARM %d/%d: %s. Charging suspended until reboot.",
+                g_alarmTrips, ALARM_MAX_TRIPS, g_alarmWhy);
+    } else {
+        logLine(ESP_LOG_ERROR, "SAFETY ALARM %d/%d: %s. Charging suspended, retry in %d min.",
+                g_alarmTrips, ALARM_MAX_TRIPS, g_alarmWhy, ALARM_RETRY_LOGS);
+    }
+}
+
+// Sets suspend_charger from the current state. Logs every change and every failure.
+static void enforceSuspend() {
+    const bool want = g_settingsHold || g_alarm || g_tempBlock;
+    const char* why = g_alarm ? g_alarmWhy : (g_settingsHold ? g_holdWhy : (g_tempBlock ? g_tempWhy : ""));
     g_readFail = false;
-    uint16_t before = rdStable(REG_CONFIG_BITS, s);
-    if (!s) { Serial.println("  could not read CONFIG_BITS reliably; not writing."); return; }
-    uint16_t after = before ^ mask;
-    if (!writeWordOnce(REG_CONFIG_BITS, after)) { Serial.println("  write FAILED"); return; }
-    uint16_t check = rdStable(REG_CONFIG_BITS, s);
-    Serial.printf(">> WROTE CONFIG_BITS: 0x%04X -> 0x%04X (readback 0x%04X%s)  %s is now %s\n",
-                  before, after, check, s ? "" : ", unstable", name, (check & mask) ? "ON" : "OFF");
+    if (!setConfigBits(CFG_SUSPEND_CHARGER, want)) {
+        logLine(ESP_LOG_ERROR, "could not %s the charger (%s)",
+                want ? "SUSPEND" : "release", want ? why : "all checks pass");
+        g_suspendState = -1;
+        return;
+    }
+    const int now = want ? 1 : 0;
+    if (now != g_suspendState) {
+        if (want) logLine(ESP_LOG_WARN, "charging suspended: %s", why);
+        else      logLine(ESP_LOG_INFO, "charging allowed");
+    }
+    g_suspendState = now;
 }
 
-static void help() {
-    Serial.println("Commands: + / - = charge current up/down 0.25 A, g = clear alarm and resume,");
-    Serial.println("          s = toggle suspend_charger, d = full dump, m = toggle force_meas_sys_on,");
-    Serial.println("          r = re-measure rise time, h = help");
+// Settings, readings, safety and suspend, in that order.
+static void runChecks(bool boot) {
+    bool changed = false;
+    bool ok = applyChargeSettings(changed);
+    if (!ok && !g_settingsHold) {
+        logLine(ESP_LOG_ERROR, "charge settings not applied: %s. Charger held suspended.", g_holdWhy);
+    } else if (ok && g_settingsHold) {
+        logLine(ESP_LOG_INFO, "charge settings verified");
+    }
+    g_settingsHold = !ok;
+    if (changed && !boot) {
+        logLine(ESP_LOG_WARN, "charge settings had reset (did the LTC4015 lose power?); re-applied");
+    }
+
+    if (g_alarm && g_alarmTrips < ALARM_MAX_TRIPS && ++g_alarmAge >= ALARM_RETRY_LOGS) {
+        g_alarm = false;
+        logLine(ESP_LOG_WARN, "retrying after safety alarm (%s)", g_alarmWhy);
+    }
+
+    Telemetry t;
+    readTelemetry(t);
+    updateTemperature(t);
+    checkElectrical(t);
+    enforceSuspend();
+    telemetryLine(t);
+
+    g_failCount = t.ok ? 0 : g_failCount + 1;
+    if (g_failCount >= LOST_AFTER_FAILS) {
+        g_chargerFound = false;
+        g_failCount = 0;
+        g_notFoundAge = 0;
+        logLine(ESP_LOG_ERROR, "LTC4015 lost: %d minutes of failed reads. The chip's own state applies "
+                "until it answers again.", LOST_AFTER_FAILS);
+        return;
+    }
+
+    // A setting that keeps failing would otherwise dump every minute.
+    ++g_sinceChangedDump;
+    bool changedDump = changed && g_sinceChangedDump >= DUMP_EVERY_N_LOGS;
+    if (boot || changedDump || ++g_logCount >= DUMP_EVERY_N_LOGS) {
+        g_logCount = 0;
+        if (changedDump) g_sinceChangedDump = 0;
+        fullDump(boot ? "start-up" : (changedDump ? "settings re-applied" : "hourly"));
+    }
 }
 
 static void onChargerFound() {
-    enforceSettings(true);
-    fullDump();
-    if (g_settingsHold) {
-        Serial.println("NOT READY: fix the line marked !! above before connecting a cell.");
-        return;
-    }
-    Serial.println("READY. To charge a cell:");
-    Serial.println("  1. Keep 12 V on the solar input (J2), bench limit ~0.5 A, and confirm the");
-    Serial.println("     '>> charge settings OK' line above shows the current you want.");
-    Serial.println("  2. Connect the cell THROUGH its protection board, + and - checked with a meter.");
-    Serial.println("  3. Watch VBAT rise, IBAT hold near the setting, then taper once VBAT reaches 4.2 V.");
+    logLine(ESP_LOG_INFO, "LTC4015 found at 0x%02X", LTC4015_ADDR);
+    g_suspendState = -1;
+    runChecks(true);   // full checks and a settings dump, as at start-up
 }
 
-// ---- Arduino ------------------------------------------------------------------------------------
-static bool chargerFound = false;
-
+// ---- Public -----------------------------------------------------------------------------------
 void powerSetup() {
-    Serial.begin(115200);
-    delay(1500);
-    Serial.println("\n=== walter-link LTC4015 charger test rev5 (software I2C ~10 kHz) ===");
-
     gpio_reset_pin(PIN_I2C_PWR);
     gpio_set_direction(PIN_I2C_PWR, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_I2C_PWR, 1);
+    gpio_set_level(PIN_I2C_PWR, 1);    // LTC4015 DVCC + pull-ups R1/R2
     delay(20);
-    Serial.println("IO1 (I2C_BUSPOW) driven HIGH: LTC4015 DVCC + pull-ups R1/R2 powered.");
-
     lineMode(PIN_SDA);
     lineMode(PIN_SCL);
     delay(2);
-    Serial.printf("Idle levels: SDA(IO2)=%s  SCL(IO42)=%s\n",
-                  gpio_get_level(PIN_SDA) ? "HIGH" : "LOW", gpio_get_level(PIN_SCL) ? "HIGH" : "LOW");
-
-    riseReport();
     busRecover();
 
     int acks = 0;
     for (int i = 0; i < 20; ++i) acks += probe() ? 1 : 0;
-    Serial.printf("Address 0x68 probe: %d/20 ACKs\n", acks);
-    chargerFound = acks > 0;
-    if (chargerFound) onChargerFound();
-    else Serial.println("LTC4015 not answering. Check 12 V on J2 and the GND link. Retrying every 5 s.");
-    help();
+    g_chargerFound = acks > 0;
+    if (g_chargerFound) {
+        if (acks < 20) logLine(ESP_LOG_WARN, "LTC4015 answered %d/20 probes", acks);
+        onChargerFound();
+    } else {
+        logLine(ESP_LOG_ERROR, "LTC4015 not answering at 0x%02X (check input power and GND). "
+                "The chip's own defaults apply until it answers.", LTC4015_ADDR);
+    }
+    flushSd();
 }
 
 void powerLog() {
-//    while (Serial.available()) {
-        char c = (char)Serial.read();
-        if (c == 'd') fullDump();
-        else if (c == 'm') toggleConfigBit(CFG_FORCE_MEAS_SYS_ON, "force_meas_sys_on");
-        else if (c == 's') toggleConfigBit(CFG_SUSPEND_CHARGER, "suspend_charger");
-        else if (c == 'r') riseReport();
-        else if (c == 'h') help();
-        else if (c == '+' || c == '-') {
-            float next = g_chargeA + (c == '+' ? CHARGE_STEP_A : -CHARGE_STEP_A);
-            if (next < CHARGE_MIN_A) next = CHARGE_MIN_A;
-            if (next > CHARGE_MAX_A) next = CHARGE_MAX_A;
-            g_chargeA = next;
-            enforceSettings(true);
-        }
-        else if (c == 'g') {
-            g_alarm = false;
-            if (g_settingsHold) {
-                Serial.println(">> alarm cleared, but the charger stays held until the charge settings apply.");
-            } else {
-                bool ok = setSuspend(false);
-                Serial.printf(">> alarm cleared, charger %s\n", ok ? "resumed" : "resume FAILED");
-            }
-        }
-//    }
-
-    static uint32_t last = 0;
-    if (millis() - last >= (chargerFound ? 2000u : 5000u)) {
-        last = millis();
-        if (chargerFound) {
-            enforceSettings(false);             // re-applies if the chip reset; holds suspended if it can't
-            if (g_alarm) setSuspend(true);      // keep a latched alarm enforced across chip resets
-            telemetryLine();
-        } else if (probe()) {
-            chargerFound = true;
+    if (!g_chargerFound) {
+        if (probe()) {
+            g_chargerFound = true;
             onChargerFound();
+        } else if (++g_notFoundAge >= NOT_FOUND_WARN_LOGS) {
+            g_notFoundAge = 0;
+            logLine(ESP_LOG_ERROR, "LTC4015 still not answering: charge settings and limits are NOT applied");
         }
+    } else {
+        runChecks(false);
     }
+    flushSd();
+}
+
+void powerSetLogSink(PowerLogSink sink) {
+    g_sink = sink;
+    g_sdBuf.clear();
+    if (!g_sink) return;
+    if (g_chargerFound) fullDump("log started");
+    else logLine(ESP_LOG_WARN, "LTC4015 not found yet");
+    flushSd();
+}
+
+bool powerTemperature(float& celsius) {
+    if (!g_tempValid) return false;
+    celsius = g_tempC;
+    return true;
 }

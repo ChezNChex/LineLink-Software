@@ -7,11 +7,12 @@
 #pragma once
 
 #include "display.h"
+#include <time.h>
 
 class busArray;   // from busEntry.h (not included here: it has no include guard)
 
-// Fills `out` from the first 4 buses: route, "NOW" / "N MIN" ETAs, today's
-// date and the current time. Never sets `flash` (it has no memory between
+// Fills `out` from the first 4 buses: route, "NOW" / "N MIN" ETAs, and the
+// date and time of `now` (the caller passes it so it knows which minute is shown). Never sets `flash` (it has no memory between
 // calls). Returns false, leaving `out` untouched, if the system clock has not
 // been set yet, so 1970 dates and wrong times are never shown.
-bool boardFromBuses(busArray& buses, DisplayBoard& out);
+bool boardFromBuses(busArray& buses, DisplayBoard& out, time_t now);

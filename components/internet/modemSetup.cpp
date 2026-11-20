@@ -3,6 +3,8 @@
 #include <cstring>
 #include <vector>
 #include <ctime>
+#include <sys/time.h>
+#include "esp_timer.h"
 
 static constexpr const char* INITIALIZE = "Initialization";
 static constexpr const char* PROCESS = "Process";
@@ -300,49 +302,116 @@ void parseData(std::string data, busArray& array) {
   }
 }
 
-static void clockCallback(const WalterModemRsp* rsp, void* args)
+// --- Clock -------------------------------------------------------------------
+// The modem's network clock (AT+CCLK?) is the reference for the time on the
+// display. It only reports whole seconds, so to know where a second starts we
+// poll it until the seconds value changes and set the ESP clock at that moment.
+// This leaves the ESP clock at most one poll behind real time, never ahead, so
+// a new minute is never shown early.
+
+static const int64_t  MIN_VALID_EPOCH = 1700000000;   // Nov 2023: anything earlier is not network time
+static const uint32_t CLOCK_POLL_MS = 20;             // gap between modem clock reads while watching for a tick
+static const int      CLOCK_BOOT_TIMEOUT_S = 120;     // how long to wait for network time after boot
+static const uint32_t CLOCK_BOOT_TICK_MS = 3000;      // a valid clock must tick within this
+
+// One blocking read of the modem clock. Returns Unix time in whole seconds, or
+// -1 if the modem did not answer or does not have network time yet.
+static int64_t readModemClock()
 {
-    if (rsp->result != WALTER_MODEM_STATE_OK) {
-        ESP_LOGE(CLOCK, "Failed to get modem clock");
+    static WalterModemRsp clockRsp;
+    clockRsp = {};
+    if (!modem.getClock(&clockRsp)) {
+        return -1;
+    }
+    if (clockRsp.type != WALTER_MODEM_RSP_DATA_TYPE_CLOCK) {
+        return -1;
+    }
+    int64_t epoch = clockRsp.data.clock.epochTime;
+    if (epoch < MIN_VALID_EPOCH) {
+        return -1;   // includes the library's -1 for "no network time"
+    }
+    return epoch;
+}
+
+// atTick = the modem's seconds changed to `epoch` just now, so this moment is
+// the start of that second. Otherwise only whole seconds are known: the ESP
+// clock is left alone if it already agrees, so its finer phase is kept.
+static void setSystemClock(int64_t epoch, bool atTick)
+{
+    timeval now{};
+    gettimeofday(&now, nullptr);
+    if (!atTick && now.tv_sec == static_cast<time_t>(epoch)) {
         return;
     }
 
-    if (rsp->type != WALTER_MODEM_RSP_DATA_TYPE_CLOCK) {
-        ESP_LOGE(CLOCK, "Unexpected response type");
-        return;
-    }
-
-    const WalterModemClockInfo& clock = rsp->data.clock;
-
-    // Update ESP32 system clock.
     timeval tv{};
-    tv.tv_sec = static_cast<time_t>(clock.epochTime);
+    tv.tv_sec = static_cast<time_t>(epoch);
     tv.tv_usec = 0;
-
     if (settimeofday(&tv, nullptr) != 0) {
         ESP_LOGE(CLOCK, "Failed to set system clock");
         return;
     }
 
-    ESP_LOGI(CLOCK, "System clock synchronized");
-    ESP_LOGI(CLOCK, "Epoch: %lld",
-             static_cast<long long>(clock.epochTime));
-
-    // Display UTC time.
-    time_t now = static_cast<time_t>(clock.epochTime);
-
-    struct tm utc;
-    gmtime_r(&now, &utc);
-
-    char buffer[32];
-    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &utc);
-
-    ESP_LOGI(CLOCK, "UTC: %s", buffer);
+    int64_t stepMs = (static_cast<int64_t>(epoch) - now.tv_sec) * 1000 - now.tv_usec / 1000;
+    if (stepMs > 1000 || stepMs < -1000) {
+        time_t t = static_cast<time_t>(epoch);
+        struct tm utc;
+        gmtime_r(&t, &utc);
+        char buffer[32];
+        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &utc);
+        ESP_LOGI(CLOCK, "System clock set to %s UTC (step %lld ms)", buffer, (long long) stepMs);
+    }
 }
 
-void syncTime(){
-    static WalterModemRsp clockResponse;
-    modem.getClock(&clockResponse, clockCallback, nullptr);
+ClockSync syncTimeAt(int64_t target, uint32_t timeoutMs)
+{
+    const int64_t start = esp_timer_get_time();
+    int64_t prev = -1;
+    int64_t lastValid = -1;
+    while (true) {
+        int64_t epoch = readModemClock();
+        if (epoch >= 0) {
+            if (epoch >= target) {
+                setSystemClock(epoch, prev >= 0 && prev < epoch);
+                return ClockSync::Reached;
+            }
+            lastValid = epoch;
+        }
+        prev = epoch;
+        if (esp_timer_get_time() - start >= static_cast<int64_t>(timeoutMs) * 1000) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(CLOCK_POLL_MS));
+    }
+    if (lastValid >= 0) {
+        // The modem is answering but has not reached `target`: the ESP clock is
+        // running ahead. Pull it back so the caller's next wait is right.
+        setSystemClock(lastValid, false);
+        return ClockSync::Behind;
+    }
+    return ClockSync::NoAnswer;
+}
+
+bool syncTime()
+{
+    int64_t epoch = -1;
+    for (int i = 0; i < CLOCK_BOOT_TIMEOUT_S; i++) {
+        epoch = readModemClock();
+        if (epoch >= 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (epoch < 0) {
+        ESP_LOGE(CLOCK, "No network time from the modem after %d s", CLOCK_BOOT_TIMEOUT_S);
+        return false;
+    }
+    if (syncTimeAt(epoch + 1, CLOCK_BOOT_TICK_MS) != ClockSync::Reached) {
+        ESP_LOGE(CLOCK, "Modem clock did not tick; not trusting it");
+        return false;
+    }
+    ESP_LOGI(CLOCK, "System clock synchronized to the modem");
+    return true;
 }
 
 bool modemSetup(){
@@ -370,7 +439,10 @@ bool modemSetup(){
       ESP_LOGE(TAG, "Failed to register to network");
       return false;
     }
-    syncTime();
+    // Nothing with a time on it may be drawn until this succeeds.
+    if (!syncTime()) {
+      return false;
+    }
     return true;
 }
 

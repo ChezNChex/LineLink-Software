@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 #include <ctime>
+#include <cstdint>
 #include "busEntry.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,4 +25,15 @@ void getData(busArray& array);
 void espPrint(char chr);
 int receiveDataUsage();
 void modemLightSleep(int sec, bool sleep);
-void syncTime();
+// Blocking. Waits for network time from the modem, then sets the system clock
+// at the start of a second. Returns false if no valid time arrives.
+bool syncTime();
+
+enum class ClockSync {
+    Reached,    // modem clock is at or past the target; system clock set from it
+    Behind,     // modem answered but has not reached the target yet (system clock pulled back to it)
+    NoAnswer,   // no valid answer from the modem; system clock untouched
+};
+// Polls the modem clock until it reads `target` (Unix seconds) or later, for at
+// most timeoutMs, and sets the system clock from it.
+ClockSync syncTimeAt(int64_t target, uint32_t timeoutMs);

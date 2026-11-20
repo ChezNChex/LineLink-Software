@@ -105,7 +105,7 @@ bool fileWrite(std::string& data){
     if (!activeSDCard()) {
         return false;
     }
-    File log = SD_MMC.open(LOG, FILE_WRITE);
+    File log = SD_MMC.open(LOG, FILE_APPEND);
     if (log) {
         log.printf("%s\n", data.c_str());
         return true;
@@ -117,7 +117,7 @@ bool fileWrite(const char* data){
     if (!activeSDCard()) {
         return false;
     }
-    File log = SD_MMC.open(LOG, FILE_WRITE);
+    File log = SD_MMC.open(LOG, FILE_APPEND);
     if (log) {
         log.println(data);
         return true;
@@ -129,7 +129,7 @@ bool fileWrite(int data){
     if (!activeSDCard()) {
         return false;
     }
-    File log = SD_MMC.open(LOG, FILE_WRITE);
+    File log = SD_MMC.open(LOG, FILE_APPEND);
     if (log) {
         log.printf("Bytes received on modem from HTTP POST response: %d\n", data);
         return true;
@@ -141,7 +141,7 @@ bool fileWrite(busArray& array){
     if (!activeSDCard()) {
         return false;
     }
-    File log = SD_MMC.open(LOG, FILE_WRITE);
+    File log = SD_MMC.open(LOG, FILE_APPEND);
     if (log) {
         for (int i = 0; i < array.size(); i++){
             log.printf("Route: %s, ETA: %d min(s)\n", array.getRoute(i).c_str(), array.getETA(i));
