@@ -15,3 +15,6 @@ CONFIG_SPIRAM_MEMTEST=y
 # app_main does the page parsing and the charger log (float formatting): the
 # default 3.5 KB main stack is too tight for that.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# Required by arduino-esp32 (the build stops without it)
+CONFIG_FREERTOS_HZ=1000
