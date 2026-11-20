@@ -25,6 +25,10 @@ static void listRoot() {
     Serial.println();
 }
 
+void power3v3Enable(){
+    power3v3On();
+}
+
 bool activeSDCard(){
     return SD_MMC.cardType() != CARD_NONE;
 }

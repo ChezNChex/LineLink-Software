@@ -943,6 +943,11 @@ bool displayInit()
     memset(&S, 0, sizeof(S));
     S.mode = DisplayMode::Fast;
     S.validMs = cfg::DEFAULT_VALID_MS;
+    // The panel keeps its image through a reboot, but the driver assumes it is
+    // white. A fast update only redraws pixels that differ from that, so old
+    // content would stay on screen. Make the first fast board start with a
+    // clean refresh (messages always do one).
+    S.fastCount = cfg::CLEAN_EVERY_N_FAST;
 
     s_lock = xSemaphoreCreateMutex();
     s_wake = xSemaphoreCreateBinary();

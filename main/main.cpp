@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <ctime>
@@ -15,7 +16,18 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
-#include "powerLog.h"
+
+// ---------------------------------------------------------------------------
+// DEMO BUILD: display-driver-only PCB. No charger, no SD card, no logging,
+// display always on Fast refresh (no temperature input).
+//
+//   USE_CANNED_DATA 0 = live bus data over cellular (needs the SIM to connect)
+//   USE_CANNED_DATA 1 = made-up buses, no cellular at all. The clock starts
+//                       from the firmware's build time (Central time), so it is
+//                       only right if flashed straight after building, and it
+//                       restarts from that same time after every reboot.
+// ---------------------------------------------------------------------------
+#define USE_CANNED_DATA 1
 
 busArray array;
 
@@ -36,28 +48,10 @@ static const int64_t  WAKE_EARLY_MS = 1500;      // wake this long before the mi
 static const int64_t  MIN_SLEEP_MS = 500;        // shorter than this is not worth a light sleep
 static const uint32_t TICK_TIMEOUT_MS = 5000;    // extra time allowed for the modem to reach the minute
 
-// Passes the charger's thermistor reading to the display, which picks its
-// refresh mode from it. With no valid reading the display keeps the last one.
-static void updateTemperature(){
-    float celsius;
-    bool known = powerTemperature(celsius);
-    if (known) {
-        displaySetTemperature(static_cast<int>(lroundf(celsius)));
-    }
-    // Slow refresh works across the panel's whole range, so use it while the
-    // temperature is unknown rather than assuming it is warm enough for Fast.
-    displayTestForceSlow(!known);
-}
-
-static bool sdLogSink(const char* text){
-    return fileWrite(text);
-}
-
 static void rebootIfDisplayStuck()
 {
     if (!displayIsHealthy()) {
         ESP_LOGE("display", "panel stuck, rebooting");
-        SDClose();
         displayPowerOff();
         esp_restart();
     }
@@ -128,6 +122,17 @@ static void waitForNextMinute(){
         lightSleep(untilWake);
     }
 
+#if USE_CANNED_DATA
+    // No modem: the ESP clock alone decides when the minute starts.
+    while (true) {
+        int64_t left = target * 1000 - nowMs();
+        if (left <= 0) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(left > 20 ? left - 10 : 1));
+    }
+#endif
+
     while (true) {
         int64_t untilTick = target * 1000 - nowMs();
         if (untilTick > WAKE_EARLY_MS) {
@@ -152,7 +157,54 @@ static void logBuses(){
     }
 }
 
-static void fetchData(){
+#if USE_CANNED_DATA
+// Made-up routes: each runs every `headway` minutes, first at `offset` past
+// midnight. Recomputed from the clock each minute, so ETAs count down, a bus
+// at NOW leaves the next minute, and later buses move up.
+struct CannedRoute { const char* route; int headway; int offset; };
+static const CannedRoute CANNED_ROUTES[] = {
+    {"11", 15, 4}, {"12", 20, 9}, {"15", 30, 17}, {"21", 25, 2}, {"27", 40, 23},
+};
+
+static void cannedData(busArray& buses){
+    time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    const int minuteOfDay = t.tm_hour * 60 + t.tm_min;
+    buses.clear();
+    for (const CannedRoute& r : CANNED_ROUTES) {
+        int eta = ((r.offset - minuteOfDay) % r.headway + r.headway) % r.headway;
+        buses.setEntry(r.route, eta);
+        buses.setEntry(r.route, eta + r.headway);
+    }
+    buses.sort();
+}
+
+// Sets the clock from the build time (__DATE__ "Nov 20 2026", __TIME__ "14:03:22"),
+// read as Central time.
+static void setClockFromBuildTime(){
+    static const char* MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = {0};
+    int day = 1, year = 2026, hh = 0, mm = 0, ss = 0;
+    sscanf(__DATE__, "%3s %d %d", mon, &day, &year);
+    sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
+    const char* m = strstr(MONTHS, mon);
+    struct tm t = {};
+    t.tm_year = year - 1900;
+    t.tm_mon = m ? static_cast<int>(m - MONTHS) / 3 : 0;
+    t.tm_mday = day;
+    t.tm_hour = hh;
+    t.tm_min = mm;
+    t.tm_sec = ss;
+    t.tm_isdst = -1;     // let the time zone rules decide CST or CDT
+    timeval tv = {};
+    tv.tv_sec = mktime(&t);
+    settimeofday(&tv, nullptr);
+    ESP_LOGW("CLOCK", "canned mode: clock set from build time %s %s (not network time)", __DATE__, __TIME__);
+}
+#endif
+
+[[maybe_unused]] static void fetchData(){   // unused in canned mode
     getData(array);
     array.sort();
     logBuses();
@@ -182,10 +234,6 @@ static void fetchData(){
         dataCounter = 1;    // No bus detected
     }
     updateDisplay();        // Display Update on Data Received
-    getTimeStamp(timeStamp, &timeinfo);
-    fileWrite(timeStamp);
-    fileWrite(array);
-    fileWrite(receiveDataUsage());
     counter = 0;
 }
 
@@ -195,11 +243,21 @@ extern "C" void app_main(void)
     setenv("TZ", "CST6CDT", 1);
     tzset();
 
-    //Display Initialization
     initArduino();      // TEST: Arduino core is needed by the display library
+    power3v3Enable();   // 3.3 V peripheral rail (IO0), before the display starts
+
+    // No temperature is ever given, so the display stays on Fast refresh.
+    // Fast is out of the panel's spec below 0 C: indoor demo use only.
     displayInit();
-    powerSetup();       // charger: safe settings first, then the thermistor reading
-    updateTemperature();    // before the first draw, so the refresh mode matches the temperature
+
+#if USE_CANNED_DATA
+    ESP_LOGW("MAIN", "DEMO: canned bus data, no cellular");
+    setClockFromBuildTime();
+    cannedData(array);
+    logBuses();
+    updateDisplay();
+#else
+    ESP_LOGI("MAIN", "DEMO: live bus data");
     displayMessage("CONNECTING");
 
     //Modem Code (also sets the clock from network time; no board is drawn before this)
@@ -209,35 +267,33 @@ extern "C" void app_main(void)
         esp_restart();
     }
 
-    if (SDInitialize()) {
-        powerSetLogSink(sdLogSink);     // from here on the power log also goes to the SD card
-    }
-
     fetchData();
+#endif
 
     //Running Logic: one pass per minute, starting right after the minute changes
     while(true) {
         waitForNextMinute();
         counter += 1;
 
+#if USE_CANNED_DATA
+        cannedData(array);
+        logBuses();
+        updateDisplay();
+#else
         // Redraw at once so the time is never left on the old minute, even on
         // minutes that fetch (the fetch takes 10+ seconds).
         array.update();
         logBuses();
         updateDisplay();
 
-        // Charger checks and log, after the minute's redraw so they never delay it.
-        powerLog();
-        updateTemperature();
-
         if (counter >= dataCounter){
             fetchData();
         }
+#endif
 
         ESP_LOGI("MAIN", "Counter: %d, Data Counter: %d", counter, dataCounter);
         logTimeStamp();
     }
-    SDClose();
     displayPowerOff();
     esp_restart();
 }

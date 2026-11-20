@@ -23,6 +23,9 @@ static const char* LOG = "/Log.txt";
 static const char *SDCARD = "SD Card";
 static const char *ERROR = "Error";
 
+// Ramps up the 3.3 V peripheral rail (IO0, active low). SDInitialize() also does this.
+void power3v3Enable();
+
 bool SDInitialize();
 bool fileWrite(std::string& data);
 bool fileWrite(const char* data);
