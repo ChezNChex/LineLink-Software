@@ -55,6 +55,9 @@ static const float CHARGING_A = 0.05f;           // more than this into the batt
 static const int   LOW_CONFIRM_READS = 2;        // minutes in a row below BATT_LOW_V while running
 static const int   LOW_BATT_SLEEP_MIN = 30;
 
+// Taken off the ESP32's own temperature when it is the only reading there is.
+static const float ESP_SELF_HEAT_C = 15.0f;
+
 // ---- Failures ------------------------------------------------------------------------------
 static const int FETCH_FAILS_FOR_MESSAGE = 3;    // failed fetches in a row before the board is replaced by a message
 static const int FETCH_FAILS_FOR_RESTART = 15;   // ...and before the sign restarts (which restarts the modem)
@@ -91,36 +94,55 @@ static void logEvent(const char* fmt, ...) __attribute__((format(printf, 1, 2)))
 
 // Passes the temperature to the display, which picks its refresh mode from it
 // and refuses to draw outside the panel's range (below -15 C or above 60 C).
-// The board thermistor is used if it has a valid reading. Otherwise the charger
-// chip's own temperature keeps the too-cold check working, and the slow refresh
-// is used because that reading is only rough. With no reading at all the
-// display keeps the last one, also with the slow refresh.
+// The display never draws without a temperature: it could be too cold.
+//   1. Board thermistor: the real reading; fast refresh allowed.
+//   2. Charger chip temperature, if the thermistor has no valid reading.
+//   3. The ESP32's own temperature, if the charger is not answering at all.
+//      The chip runs warmer than its surroundings, so ESP_SELF_HEAT_C is taken
+//      off: it must read above 0 C before anything is drawn.
+// 2 and 3 are rough, so the slow refresh (good for the whole range) is used.
+// With no reading at all, drawing is blocked.
 static void updateTemperature(){
-    float celsius;
+    float celsius = 0;
+    const char* source = "thermistor";
     bool known = powerTemperature(celsius);
-    if (known || powerDieTemperature(celsius)) {
+    bool have = known;
+    if (!have && powerDieTemperature(celsius)) {
+        have = true;
+        source = "no thermistor reading; charger chip";
+    }
+    if (!have) {
+        float chip = temperatureRead();
+        if (!std::isnan(chip) && chip > -60.0f && chip < 130.0f) {
+            celsius = chip - ESP_SELF_HEAT_C;
+            have = true;
+            source = "charger not answering; ESP32 chip less self-heating allowance";
+        }
+    }
+    if (have) {
         displaySetTemperature(static_cast<int>(lroundf(celsius)));
+    } else {
+        displayClearTemperature();
     }
     displayTestForceSlow(!known);
 
     // Log every change of refresh mode, with the reading that caused it.
     static bool modeLogged = false;
-    static DisplayMode lastMode = DisplayMode::Fast;
+    static DisplayMode lastMode = DisplayMode::Blocked;
     DisplayMode mode = displayGetMode();
     if (!modeLogged || mode != lastMode) {
         modeLogged = true;
         lastMode = mode;
-        char reading[64];
-        if (known) {
-            snprintf(reading, sizeof(reading), "thermistor %.1f C", celsius);
-        } else if (powerDieTemperature(celsius)) {
-            snprintf(reading, sizeof(reading), "no thermistor, charger chip %.1f C", celsius);
+        char reading[96];
+        if (have) {
+            snprintf(reading, sizeof(reading), "%s %.1f C", source, celsius);
         } else {
-            snprintf(reading, sizeof(reading), "no temperature reading");
+            snprintf(reading, sizeof(reading), "no temperature reading at all");
         }
         const char* what = mode == DisplayMode::Fast ? "fast refresh"
                          : mode == DisplayMode::Slow ? "slow refresh"
-                         : "NOT UPDATING, outside the panel's temperature range";
+                         : (have ? "NOT UPDATING, outside the panel's temperature range"
+                                 : "NOT UPDATING, it could be too cold");
         logEvent("display: %s (%s)", what, reading);
     }
 }
@@ -195,6 +217,8 @@ static const char* resetName(){
         case ESP_RST_DEEPSLEEP: return "wake from sleep";
         case ESP_RST_BROWNOUT:  return "BROWNOUT (supply voltage dropped)";
         case ESP_RST_EXT:       return "reset pin";
+        case ESP_RST_USB:       return "reset over USB";
+        case ESP_RST_JTAG:      return "reset over JTAG";
         default:                return "other";
     }
 }
@@ -535,7 +559,15 @@ extern "C" void app_main(void)
     }
     rebootIfDisplayStuck();
 
-    updateTemperature();    // before the first draw, so the refresh mode matches the temperature
+    updateTemperature();    // before the first draw: nothing is drawn without a temperature
+
+    // Without the charger there is no battery voltage and no charge limits, so
+    // the sign does not run: it says so (if it is warm enough to draw) and
+    // tries again later.
+    if (!powerChargerFound()) {
+        failSleep("BATTERY CHARGER NOT ANSWERING");
+    }
+
     displayMessage("CONNECTING");
 
     //Modem Code (also sets the clock from network time; no board is drawn before this)
@@ -571,6 +603,9 @@ extern "C" void app_main(void)
         updateTemperature();
         batteryCheck(false);
         logModemEvents();
+        if (!powerChargerFound()) {     // lost while running (several minutes of failed reads)
+            failSleep("BATTERY CHARGER NOT ANSWERING");
+        }
 
         if (counter >= dataCounter){
             fetchData();

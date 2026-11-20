@@ -41,3 +41,7 @@ bool powerDieTemperature(float& celsius);
 // no valid reading (charger not found, read failed, or the chemistry jumpers
 // are not Li-ion).
 bool powerBattery(float& voltsPerCell, float& chargeAmps);
+
+// false = the charger is not answering (never found, or lost after several
+// minutes of failed reads). The battery and the charge limits are then unknown.
+bool powerChargerFound();

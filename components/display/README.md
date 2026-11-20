@@ -435,8 +435,10 @@ is no interaction.
 - **Measured refresh timings (2026-11-10, room temperature):** FAST 1.78 s,
   SLOW 4.5 s. So a message costs ~5.4 s (clean refresh + draw), a flash cycle
   ~7.2 s, a plain board 1.8 s.
-- **"FAST before the first temperature" is unverified** as harmless. Reading
-  the sensor before the first draw sidesteps it.
+- **Nothing is drawn before the first temperature.** The display starts
+  Blocked and stays that way until `displaySetTemperature()` is called, and
+  goes back to Blocked on `displayClearTemperature()`: without a reading it
+  could be too cold for the panel.
 
 **TODOs and open decisions**
 - Board expiry time (`validForSec`), tied to main's dynamic fetch timing;

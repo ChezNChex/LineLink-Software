@@ -19,7 +19,7 @@ constexpr int DISPLAY_ROWS = 4;
 
 // Fast  = normal refresh (0..50 C).
 // Slow  = full refresh, up to ~30 s when cold (-15..60 C).
-// Blocked = temperature outside the panel's range: draw requests are refused.
+// Blocked = temperature outside the panel's range, or not known: draw requests are refused.
 enum class DisplayMode : uint8_t { Fast, Slow, Blocked };
 
 struct DisplayRow {
@@ -66,10 +66,16 @@ bool displayWaitIdle(uint32_t timeoutMs);
 // Input
 // ---------------------------------------------------------------------------
 
-// Call whenever the temperature sensor is read, ideally before the first draw.
+// Call whenever the temperature sensor is read, and before the first draw:
+// nothing is drawn until a temperature has been set, because without one it
+// could be too cold for the panel.
 // The display picks Fast/Slow from it and forwards it to the panel.
 // Readings outside -40..85 C are ignored as sensor errors.
 void displaySetTemperature(int celsius);
+
+// Call when there is no temperature reading any more. Drawing is blocked until
+// displaySetTemperature() is called again.
+void displayClearTemperature();
 
 // Current refresh mode. Blocked means draw requests are being refused.
 DisplayMode displayGetMode();

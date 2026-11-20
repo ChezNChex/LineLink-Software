@@ -987,3 +987,7 @@ bool powerBattery(float& voltsPerCell, float& chargeAmps) {
     chargeAmps = g_battA;
     return true;
 }
+
+bool powerChargerFound() {
+    return g_chargerFound;
+}

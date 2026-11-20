@@ -536,7 +536,7 @@ static struct
     // Temperature and mode
     bool     tempKnown;
     int      tempC;
-    DisplayMode mode;         // from temperature + hysteresis (Fast until known)
+    DisplayMode mode;         // from temperature + hysteresis (Blocked until known)
     bool     forceSlow;       // test hook
     uint32_t fastCount;       // fast updates since the last clean refresh
 } S;
@@ -626,7 +626,14 @@ static bool submit(const Request& req)
     Lock l;
     if (S.mode == DisplayMode::Blocked)
     {
-        ESP_LOGW(TAG, "request refused: temperature %d C is outside the panel's range", S.tempC);
+        if (S.tempKnown)
+        {
+            ESP_LOGW(TAG, "request refused: temperature %d C is outside the panel's range", S.tempC);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "request refused: no temperature reading, so it may be too cold to draw");
+        }
         return false;
     }
 
@@ -873,7 +880,14 @@ static void process(const Request& req)
 
     if (mode == DisplayMode::Blocked)
     {
-        ESP_LOGW(TAG, "request dropped: temperature %d C is outside the panel's range", tempC);
+        if (tempKnown)
+        {
+            ESP_LOGW(TAG, "request dropped: temperature %d C is outside the panel's range", tempC);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "request dropped: no temperature reading");
+        }
         return;
     }
 
@@ -976,7 +990,7 @@ bool displayInit()
         return true;
     }
     memset(&S, 0, sizeof(S));
-    S.mode = DisplayMode::Fast;
+    S.mode = DisplayMode::Blocked;   // nothing is drawn until a temperature has been set
     S.validMs = cfg::DEFAULT_VALID_MS;
 
     s_lock = xSemaphoreCreateMutex();
@@ -1078,11 +1092,26 @@ void displaySetTemperature(int celsius)
     }
 }
 
+void displayClearTemperature()
+{
+    if (!S.inited)
+    {
+        return;
+    }
+    Lock l;
+    if (S.tempKnown || S.mode != DisplayMode::Blocked)
+    {
+        ESP_LOGW(TAG, "no temperature reading: drawing is blocked until there is one");
+    }
+    S.tempKnown = false;
+    S.mode = DisplayMode::Blocked;
+}
+
 DisplayMode displayGetMode()
 {
     if (!S.inited)
     {
-        return DisplayMode::Fast;
+        return DisplayMode::Blocked;
     }
     Lock l;
     return effectiveMode();
