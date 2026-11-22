@@ -161,9 +161,9 @@ static void logBuses(){
 // Made-up routes: each runs every `headway` minutes, first at `offset` past
 // midnight. Recomputed from the clock each minute, so ETAs count down, a bus
 // at NOW leaves the next minute, and later buses move up.
-struct CannedRoute { const char* route; int headway; int offset; };
+struct CannedRoute { const char* route; int headway; int offset; bool gpsLost; };
 static const CannedRoute CANNED_ROUTES[] = {
-    {"11", 15, 4}, {"12", 20, 9}, {"15", 30, 17}, {"21", 25, 2}, {"27", 40, 23},
+    {"202", 15, 4, false}, {"21", 20, 9, false}, {"202A", 30, 17, true}, {"Q", 25, 2, false},
 };
 
 static void cannedData(busArray& buses){
@@ -174,8 +174,8 @@ static void cannedData(busArray& buses){
     buses.clear();
     for (const CannedRoute& r : CANNED_ROUTES) {
         int eta = ((r.offset - minuteOfDay) % r.headway + r.headway) % r.headway;
-        buses.setEntry(r.route, eta);
-        buses.setEntry(r.route, eta + r.headway);
+        buses.setEntry(r.route, eta, r.gpsLost);
+        buses.setEntry(r.route, eta + r.headway, r.gpsLost);
     }
     buses.sort();
 }
@@ -253,6 +253,12 @@ extern "C" void app_main(void)
 #if USE_CANNED_DATA
     ESP_LOGW("MAIN", "DEMO: canned bus data, no cellular");
     setClockFromBuildTime();
+
+    // Demo of the error screen: "OFFLINE" for about 10 s, counted from when it
+    // is fully drawn, before the canned board.
+    displayMessage("OFFLINE");
+    displayWaitIdle(60000);
+    vTaskDelay(pdMS_TO_TICKS(10000));
     cannedData(array);
     logBuses();
     updateDisplay();

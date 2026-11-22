@@ -3,10 +3,11 @@
 #include <algorithm>
 #include "busEntry.h"
 
-void busArray::setEntry(std::string newRoute, int newETA){
+void busArray::setEntry(std::string newRoute, int newETA, bool gpsLost){
     busEntry entry;
     entry.route = newRoute;
     entry.eta = newETA;
+    entry.gpsLost = gpsLost;
     Array.push_back(entry);
 }
 
@@ -24,6 +25,13 @@ int busArray::getETA(int index) {
     }
     std::vector<busEntry>::iterator it = Array.begin() + index;
     return it->eta;
+}
+
+bool busArray::getGpsLost(int index) {
+    if (index >= Array.size()){
+        return false;
+    }
+    return Array[index].gpsLost;
 }
 
 void busArray::clear() {

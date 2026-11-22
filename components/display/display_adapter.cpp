@@ -55,6 +55,7 @@ bool boardFromBuses(busArray& buses, DisplayBoard& out, time_t now)
             strcpy(b.rows[i].eta, "1+ HR");   // TODO: hour format not decided yet
         }
         b.rows[i].flash = false;
+        b.rows[i].gpsLost = buses.getGpsLost(i);
     }
     b.rowCount = (uint8_t)count;
 

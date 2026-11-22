@@ -14,6 +14,7 @@
 
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include <Arduino.h>
 #include <SPI.h>
 #include "esp_log.h"
@@ -65,16 +66,29 @@ static const uint8_t ORIENTATION = 2;
 // Layout (960 x 768)
 static const uint16_t W = 960;
 static const uint16_t H = 768;
-static const uint16_t MARGIN = 40;
-static const uint16_t BAR_H = 112;                  // top and bottom black bars
-static const uint16_t ROW_H = (H - 2 * BAR_H) / DISPLAY_ROWS;   // 136
-static const uint16_t DASH_W = 240;                 // placeholder dash
-static const uint16_t DASH_H = 16;
+static const uint16_t MARGIN = 20;                  // left/right edge to text
+// Two sizes (see tools/gen_busfont.py): FONT_TEXT, capitals at the ADA minimum
+// of 5/8 in, for all text; FONT_BIG, larger, for the route and the ETA number.
+// The spacing below is sized around their capital heights.
+static const uint16_t CAP = FONT_TEXT_CAP;          // capital height, px (66)
+static const uint16_t BIG_CAP = FONT_BIG_CAP;       // capital height of the route and ETA number, px (90)
+static const uint16_t BAR_PAD = 24;                 // space above and below the text in a bar
+static const uint16_t BAR_H = CAP + 2 * BAR_PAD;    // top and bottom black bars (114)
+static const uint16_t ROW_H = (H - 2 * BAR_H) / DISPLAY_ROWS;   // 135
+static const uint16_t DASH_W = BIG_CAP * 12 / 5;    // placeholder dash (216)
+static const uint16_t DASH_H = BIG_CAP / 6;         // (15)
+static const uint16_t FLASH_PAD = CAP / 4;          // black box around an ETA when it flashes (16)
 static const uint16_t MSG_W = W - 2 * MARGIN;       // message line width
-static const uint16_t MSG_LINE_H_BIG = 130;
-static const uint16_t MSG_LINE_H_SMALL = 95;
-static const uint8_t  MSG_MAX_LINES_BIG = 4;
-static const uint8_t  MSG_MAX_LINES_SMALL = 5;
+static const uint16_t MSG_LINE_H = CAP * 7 / 5;     // message line spacing, baseline to baseline (92)
+static const uint8_t  MSG_MAX_LINES = (H - 2 * BAR_H - CAP) / MSG_LINE_H + 1;   // lines that fit (6)
+static const uint16_t PILL_VPAD = 14;               // route pill: space above and below the route text
+static const uint16_t PILL_H = BIG_CAP + 2 * PILL_VPAD;   // (118); the ends are half circles of this diameter
+static const uint16_t PILL_HPAD = PILL_H * 3 / 8;   // space left and right of the route text, so it sits
+                                                    // in the straight part, clear of the curved ends (44)
+static const uint16_t ICON_GAP = 8;                 // space between the pill and the GPS-lost icon
+static const uint16_t ETA_SPACE = CAP / 5;          // space between the ETA number and "MIN"/"HR" (13)
+static_assert(FLASH_PAD * 2 + BIG_CAP < ROW_H, "flash box must fit in a row");
+static_assert(PILL_H < ROW_H, "route pill must fit in a row");
 static const size_t   MSG_MAX = 96;                 // longest message text accepted
 
 // Refresh
@@ -164,7 +178,7 @@ static const BusGlyph* findGlyph(const BusFont& font, char c)
 
 static bool fontHas(char c)
 {
-    return findGlyph(FONT_ROW, c) != nullptr;
+    return findGlyph(FONT_TEXT, c) != nullptr;
 }
 
 static uint16_t textWidth(const BusFont& font, const char* text, size_t len)
@@ -238,11 +252,118 @@ static void drawTextCentre(const BusFont& font, int32_t baseline, const char* te
     drawText(font, (cfg::W - textWidth(font, text, len)) / 2, baseline, text, len, colour);
 }
 
-// Long dash placeholder, vertically centred on the capitals of the row font
+// Long dash placeholder, vertically centred on the capitals
 static void drawDash(int32_t x, int32_t baseline, uint16_t colour)
 {
-    int32_t y = baseline - FONT_ROW.cap / 2 - cfg::DASH_H / 2;
+    int32_t y = baseline - FONT_BIG.cap / 2 - cfg::DASH_H / 2;
     fillRect(x, y, cfg::DASH_W, cfg::DASH_H, colour);
+}
+
+// Filled "pill": straight top and bottom, half-circle ends (diameter = h).
+// Drawn one pixel row at a time; w is at least h.
+static void fillPill(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t colour)
+{
+    float r = h / 2.0f;
+    for (int32_t i = 0; i < h; i++)
+    {
+        float dy = (i + 0.5f) - r;
+        int32_t inset = (int32_t)lroundf(r - sqrtf(r * r - dy * dy));
+        if (w - 2 * inset > 0)
+        {
+            fillRect(x + inset, y + i, w - 2 * inset, 1, colour);
+        }
+    }
+}
+
+// A 1-bit bitmap in the glyph format (rows padded to whole bytes, MSB first).
+static void drawBitmap(const uint8_t* bits, uint16_t w, uint16_t h, int32_t x, int32_t y, uint16_t colour)
+{
+    uint8_t bytesPerRow = (w + 7) / 8;
+    for (uint16_t row = 0; row < h; row++)
+    {
+        const uint8_t* line = bits + row * bytesPerRow;
+        int32_t runStart = -1;
+        for (uint16_t col = 0; col <= w; col++)
+        {
+            bool on = (col < w) && (line[col / 8] & (0x80 >> (col % 8)));
+            if (on && runStart < 0)
+            {
+                runStart = col;
+            }
+            else if (!on && runStart >= 0)
+            {
+                fillRect(x + runStart, y + row, col - runStart, 1, colour);
+                runStart = -1;
+            }
+        }
+    }
+}
+
+// Route in white on a black pill that fits the text (a circle at the least),
+// centred in the row. gpsLost adds the GPS-lost icon at the pill's top right.
+static void drawRoute(int32_t x, int32_t rowTop, const char* route, bool gpsLost)
+{
+    int32_t textW = textWidth(FONT_BIG, route);
+    int32_t w = textW + 2 * cfg::PILL_HPAD;
+    if (w < cfg::PILL_H)
+    {
+        w = cfg::PILL_H;
+    }
+    int32_t top = rowTop + (cfg::ROW_H - cfg::PILL_H) / 2;
+    fillPill(x, top, w, cfg::PILL_H, myColours.black);
+    drawText(FONT_BIG, x + (w - textW) / 2, top + (cfg::PILL_H + FONT_BIG.cap) / 2, route, myColours.white);
+    if (gpsLost)
+    {
+        drawBitmap(ICON_GPS_LOST_bits, ICON_GPS_LOST_W, ICON_GPS_LOST_H, x + w + cfg::ICON_GAP, top, myColours.black);
+    }
+}
+
+// ETA: the number in FONT_BIG and the unit words ("MIN", "HR") in FONT_TEXT,
+// on one baseline. An ETA with no digits (e.g. "NOW") is all FONT_BIG.
+static bool hasDigit(const char* text)
+{
+    for (; *text != '\0'; text++)
+    {
+        if (isdigit((unsigned char)*text))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const BusFont& etaFont(bool numeric, char c)
+{
+    bool word = isalpha((unsigned char)c) || c == ' ';
+    return (numeric && word) ? FONT_TEXT : FONT_BIG;
+}
+
+// A space in an ETA is narrower than a normal word space.
+static uint16_t etaCharWidth(bool numeric, const char* p)
+{
+    return (*p == ' ') ? cfg::ETA_SPACE : textWidth(etaFont(numeric, *p), p, 1);
+}
+
+static uint16_t etaWidth(const char* eta)
+{
+    bool numeric = hasDigit(eta);
+    uint32_t w = 0;
+    for (const char* p = eta; *p != '\0'; p++)
+    {
+        w += etaCharWidth(numeric, p);
+    }
+    return (w > 0xffff) ? 0xffff : (uint16_t)w;
+}
+
+static void drawEtaRight(int32_t right, int32_t baseline, const char* eta, uint16_t colour)
+{
+    bool numeric = hasDigit(eta);
+    int32_t x = right - etaWidth(eta);
+    for (const char* p = eta; *p != '\0'; p++)
+    {
+        drawText(etaFont(numeric, *p), x, baseline, p, 1, colour);
+        x += etaCharWidth(numeric, p);
+    }
 }
 
 // ===========================================================================
@@ -259,6 +380,7 @@ struct Screen
     Kind kind;
     char route[DISPLAY_ROWS][5];
     char eta[DISPLAY_ROWS][7];
+    bool gpsLost[DISPLAY_ROWS];
     char date[7];
     char time[9];
     char text[cfg::MSG_MAX + 1];
@@ -275,27 +397,27 @@ static void renderBoard(const Screen& s, const bool inverted[DISPLAY_ROWS])
     s_panel.clear();
 
     // Bars
-    uint16_t barBase = (cfg::BAR_H + FONT_BAR.cap) / 2;
+    uint16_t barBase = (cfg::BAR_H + FONT_TEXT.cap) / 2;
     fillRect(0, 0, cfg::W, cfg::BAR_H, myColours.black);
-    drawText(FONT_BAR, cfg::MARGIN, barBase, "ROUTE", myColours.white);
-    drawTextRight(FONT_BAR, cfg::W - cfg::MARGIN, barBase, "ETA", myColours.white);
+    drawText(FONT_TEXT, cfg::MARGIN, barBase, "ROUTE", myColours.white);
+    drawTextRight(FONT_TEXT, cfg::W - cfg::MARGIN, barBase, "ETA", myColours.white);
 
     uint16_t bottomTop = cfg::H - cfg::BAR_H;
     fillRect(0, bottomTop, cfg::W, cfg::BAR_H, myColours.black);
     if (s.date[0] != '\0')
     {
-        drawText(FONT_BAR, cfg::MARGIN, bottomTop + barBase, s.date, myColours.white);
+        drawText(FONT_TEXT, cfg::MARGIN, bottomTop + barBase, s.date, myColours.white);
     }
     if (s.time[0] != '\0')
     {
-        drawTextRight(FONT_BAR, cfg::W - cfg::MARGIN, bottomTop + barBase, s.time, myColours.white);
+        drawTextRight(FONT_TEXT, cfg::W - cfg::MARGIN, bottomTop + barBase, s.time, myColours.white);
     }
 
     // Rows
     for (uint8_t r = 0; r < DISPLAY_ROWS; r++)
     {
         int32_t rowTop = cfg::BAR_H + r * cfg::ROW_H;
-        int32_t base = rowTop + (cfg::ROW_H + FONT_ROW.cap) / 2;
+        int32_t base = rowTop + (cfg::ROW_H + FONT_BIG.cap) / 2;
 
         if (r > 0)
         {
@@ -307,7 +429,7 @@ static void renderBoard(const Screen& s, const bool inverted[DISPLAY_ROWS])
 
         if (route[0] != '\0')
         {
-            drawText(FONT_ROW, cfg::MARGIN, base, route, myColours.black);
+            drawRoute(cfg::MARGIN, rowTop, route, s.gpsLost[r]);
         }
         else
         {
@@ -320,32 +442,28 @@ static void renderBoard(const Screen& s, const bool inverted[DISPLAY_ROWS])
             continue;
         }
 
-        // If route and ETA would overlap, use the smaller font for the ETA
-        uint16_t routeW = (route[0] != '\0') ? textWidth(FONT_ROW, route) : cfg::DASH_W;
-        bool overlap = routeW + textWidth(FONT_ROW, eta) + 30 > cfg::W - 2 * cfg::MARGIN;
-        const BusFont& etaFont = overlap ? FONT_BAR : FONT_ROW;
-
+        // A 4-character route and a 6-character ETA fit side by side with room to spare.
         if (inverted != nullptr && inverted[r])
         {
-            uint16_t w = textWidth(etaFont, eta);
-            uint16_t pad = 12;
-            fillRect(cfg::W - cfg::MARGIN - w - pad, rowTop + 10, w + 2 * pad, cfg::ROW_H - 20, myColours.black);
-            drawTextRight(etaFont, cfg::W - cfg::MARGIN, base, eta, myColours.white);
+            uint16_t w = etaWidth(eta);
+            uint16_t pad = cfg::FLASH_PAD;
+            fillRect(cfg::W - cfg::MARGIN - w - pad, base - FONT_BIG.cap - pad,
+                     w + 2 * pad, FONT_BIG.cap + 2 * pad, myColours.black);
+            drawEtaRight(cfg::W - cfg::MARGIN, base, eta, myColours.white);
         }
         else
         {
-            drawTextRight(etaFont, cfg::W - cfg::MARGIN, base, eta, myColours.black);
+            drawEtaRight(cfg::W - cfg::MARGIN, base, eta, myColours.black);
         }
     }
 }
 
 // Word-wraps `text` into lines for `font`. Returns false if a word is wider
-// than the line or there are too many lines (caller then tries the small font
-// with breakLongWords = true, which never fails).
+// than the line (and breakLongWords is false) or there are too many lines.
 struct Lines
 {
-    uint16_t start[cfg::MSG_MAX_LINES_SMALL];
-    uint16_t len[cfg::MSG_MAX_LINES_SMALL];
+    uint16_t start[cfg::MSG_MAX_LINES];
+    uint16_t len[cfg::MSG_MAX_LINES];
     uint8_t  count;
 };
 
@@ -424,19 +542,15 @@ static void renderMessage(const Screen& s)
     fillRect(0, 0, cfg::W, cfg::BAR_H, myColours.black);
     fillRect(0, cfg::H - cfg::BAR_H, cfg::W, cfg::BAR_H, myColours.black);
 
-    const BusFont* font = &FONT_ROW;
-    uint16_t lineH = cfg::MSG_LINE_H_BIG;
+    const BusFont* font = &FONT_TEXT;
+    const uint16_t lineH = cfg::MSG_LINE_H;
     Lines lines;
+    // Whole words first; only break a word if it is wider than a line.
     bool truncated = false;
-
-    if (!wrapText(FONT_ROW, s.text, cfg::MSG_MAX_LINES_BIG, false, lines))
+    if (!wrapText(FONT_TEXT, s.text, cfg::MSG_MAX_LINES, false, lines) &&
+        !wrapText(FONT_TEXT, s.text, cfg::MSG_MAX_LINES, true, lines))
     {
-        font = &FONT_BAR;
-        lineH = cfg::MSG_LINE_H_SMALL;
-        if (!wrapText(FONT_BAR, s.text, cfg::MSG_MAX_LINES_SMALL, true, lines))
-        {
-            truncated = true;   // keeps the first MSG_MAX_LINES_SMALL lines
-        }
+        truncated = true;   // keeps the first MSG_MAX_LINES lines
     }
 
     // Centre the block vertically between the bars
@@ -1082,6 +1196,7 @@ bool displayBoard(const DisplayBoard& board)
         bool etaOk = copyField(req.screen.eta[r], sizeof(req.screen.eta[r]), board.rows[r].eta,
                                sizeof(board.rows[r].eta), ALLOWED_ETA, "eta");
         req.flash[r] = board.rows[r].flash && etaOk;
+        req.screen.gpsLost[r] = board.rows[r].gpsLost;
     }
     copyField(req.screen.date, sizeof(req.screen.date), board.date, sizeof(board.date), ALLOWED_DATE, "date");
     copyField(req.screen.time, sizeof(req.screen.time), board.time, sizeof(board.time), ALLOWED_TIME, "time");
