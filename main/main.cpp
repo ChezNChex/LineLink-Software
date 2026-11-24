@@ -610,9 +610,9 @@ static bool cmdLte()
 static bool cmdSpk()
 {
     static const int RATE = 16000;
-    static const int16_t LEVEL = 5000;              // of 32767: quiet, and little current on USB power
+    static const int16_t LEVEL = 14000;             // of 32767: clearly audible, still well below full scale
     static const int TONES_HZ[] = { 600, 1200 };
-    static const int TONE_MS = 700;
+    static const int TONE_MS = 1500;
 
     printf("spk: two tones (600 Hz, then 1200 Hz)\n");
     i2s_chan_handle_t tx = nullptr;

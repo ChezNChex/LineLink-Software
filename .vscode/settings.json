@@ -22,8 +22,8 @@
   "idf.openOcdConfigs": [
     "board/esp32s3-builtin.cfg"
   ],
-  "idf.port": "/dev/tty.usbmodem1101",
-  "idf.currentSetup": "/Users/Superman/.espressif/v6.1/esp-idf",
+  "idf.port": "/dev/tty.usbmodem101",
+  "idf.currentSetup": "/Users/carson.mccachern/.espressif/v6.1.1/esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3",
     "OPENOCD_USB_ADAPTER_LOCATION": "0-1"
