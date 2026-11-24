@@ -39,10 +39,13 @@ bool modemTakeEvents(std::string& out);
 bool getData(busArray& array);
 int receiveDataUsage();
 void modemLightSleep(int sec, bool sleep);
-// Switches the modem radio off and puts the whole board into deep sleep.
-// Does not return: the firmware restarts from app_main() when the time is up.
-// Also works if the modem was never started.
-[[noreturn]] void modemDeepSleep(uint32_t seconds);
+// Starts the modem if it has not been started, then switches its radio off.
+// Talks to the modem, so it can block if the modem has stopped answering.
+bool modemLowPower();
+// Deep sleep for `seconds`, with the modem library's state saved if the modem
+// was started. Sends nothing to the modem. Does not return: the firmware
+// restarts from app_main() when the time is up.
+[[noreturn]] void modemSleepNow(uint32_t seconds);
 // Blocking. Waits for network time from the modem, then sets the system clock
 // at the start of a second. Returns false if no valid time arrives.
 bool syncTime();

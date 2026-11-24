@@ -19,6 +19,7 @@
 #include <SD_MMC.h>
 
 #include "driver/gpio.h"
+#include "driver/i2s_std.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -44,7 +45,10 @@ static const char* FW_VERSION = "BENCH 1.0";
 static const gpio_num_t PIN_3V3_EN     = GPIO_NUM_0;    // low = 3V3 OUT on (screen switch, SD card, screen thermistor)
 static const gpio_num_t PIN_CHG_INT    = GPIO_NUM_9;    // charger interrupt: not used, registers are polled
 static const gpio_num_t PIN_SCREEN_PWR = GPIO_NUM_10;   // screen power switch, high = on
-static const gpio_num_t PIN_AMP_EN     = GPIO_NUM_16;   // audio amplifier enable: kept low
+static const gpio_num_t PIN_AMP_EN     = GPIO_NUM_16;   // audio amplifier enable: low except while "spk" plays
+static const gpio_num_t PIN_I2S_LRCLK  = GPIO_NUM_15;
+static const gpio_num_t PIN_I2S_BCLK   = GPIO_NUM_18;
+static const gpio_num_t PIN_I2S_DATA   = GPIO_NUM_17;   // the amplifier's data input
 static const int        PIN_SD_CMD     = 4;
 static const int        PIN_SD_CLK     = 5;
 static const int        PIN_SD_DAT0    = 6;
@@ -66,6 +70,7 @@ static bool  s_railOn = false;          // 3V3 OUT is on
 static bool  s_railManual = false;      // switched on by "rail on": commands leave it on
 static bool  s_displayStarted = false;
 static bool  s_displayStuck = false;
+static bool  s_modemHung = false;       // a modem call never came back; only a restart clears it
 static float s_ntcOffsetC = 0.0f;       // one-point calibration, from NVS
 
 // ---- Watchdogs ------------------------------------------------------------------------------
@@ -110,27 +115,38 @@ static void watchdogsStart()
 }
 
 // ---- Pins ---------------------------------------------------------------------------------------
+// gpio_config() sets a pin up as a plain GPIO, but logs a "conflict" warning
+// every time it is used on the same pin again. So it is used once per pin, and
+// later changes only touch the direction and the pulls.
+static uint64_t s_pinsSetUp = 0;
+
+static void pinSetUp(int pin, gpio_mode_t mode)
+{
+    const uint64_t bit = 1ULL << pin;
+    if (!(s_pinsSetUp & bit)) {
+        s_pinsSetUp |= bit;
+        gpio_config_t cfg = {};
+        cfg.pin_bit_mask = bit;
+        cfg.mode = mode;
+        cfg.pull_up_en = GPIO_PULLUP_DISABLE;       // never an internal pull on these pins
+        cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        cfg.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&cfg);
+        return;
+    }
+    gpio_set_direction(static_cast<gpio_num_t>(pin), mode);
+    gpio_set_pull_mode(static_cast<gpio_num_t>(pin), GPIO_FLOATING);
+}
+
 static void pinFloat(int pin)
 {
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << pin;
-    cfg.mode = GPIO_MODE_INPUT;
-    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&cfg);
+    pinSetUp(pin, GPIO_MODE_INPUT);
 }
 
 static void pinDrive(gpio_num_t pin, int level)
 {
-    gpio_set_level(pin, level);         // level first, so the pin never shows the other one
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << pin;
-    cfg.mode = GPIO_MODE_OUTPUT;
-    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&cfg);
+    gpio_set_level(pin, level);     // level first, so the pin never shows the other one
+    pinSetUp(pin, GPIO_MODE_OUTPUT);
     gpio_set_level(pin, level);
 }
 
@@ -184,7 +200,8 @@ static ScreenNtc readScreenNtc(bool withOffset = true)
 {
     const bool wasOn = s_railOn;
     railOn();
-    analogSetPinAttenuation(PIN_SCREEN_NTC, ADC_11db);      // full 0..3.3 V range, calibrated from eFuse
+    // The Arduino core sets the pin up on first use: ADC1, 12 dB attenuation
+    // (full 0..3.3 V range), calibrated from eFuse, no pull.
     uint32_t sum = 0;
     for (int i = 0; i < NTC_SAMPLES; i++) {
         sum += analogReadMilliVolts(PIN_SCREEN_NTC);
@@ -233,6 +250,43 @@ static bool ntcOffsetStore(float offsetC)
               nvs_commit(h) == ESP_OK;
     nvs_close(h);
     return ok;
+}
+
+// ---- Calls that can block for ever ----------------------------------------------------------------
+// The modem library waits without a time limit if the modem stops answering.
+// Such calls run in their own task while the console task keeps feeding the
+// watchdogs and gives up after a time limit. A task that never comes back is
+// left behind; the modem is then unusable until the module restarts.
+struct Job {
+    bool (*run)();
+    volatile bool done;
+    volatile bool result;
+};
+
+static void jobTask(void* arg)
+{
+    Job* job = static_cast<Job*>(arg);
+    job->result = job->run();
+    job->done = true;
+    vTaskDelete(nullptr);
+}
+
+// Returns false if the job did not finish in time (its result is then not valid).
+static bool runWithTimeout(bool (*run)(), uint32_t timeoutMs, bool& result)
+{
+    static Job job;         // static: a job that never finishes still owns it
+    job.run = run;
+    job.done = false;
+    job.result = false;
+    if (xTaskCreatePinnedToCore(jobTask, "job", 8192, &job, 2, nullptr, 0) != pdPASS) {
+        return false;
+    }
+    for (uint32_t waited = 0; !job.done && waited < timeoutMs; waited += 50) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        feedDogs();
+    }
+    result = job.result;
+    return job.done;
 }
 
 // ---- Commands -----------------------------------------------------------------------------------
@@ -376,6 +430,10 @@ static bool cmdEpd(const char* pattern)
         printf("epd: FAIL, the screen did not answer earlier. Check the cable and restart.\n");
         return false;
     }
+    if (s_modemHung) {
+        printf("epd: refused, the modem is in an unknown state (it may be transmitting). Restart the module.\n");
+        return false;
+    }
     printf("epd %s:\n", pattern);
 
     // Measured before the screen is powered, so the text screen shows resting values.
@@ -452,6 +510,10 @@ static bool cmdEpd(const char* pattern)
 static bool cmdSd()
 {
     static const char* PATH = "/r3test.txt";
+    if (s_modemHung) {
+        printf("sd: refused, the modem is in an unknown state (it may be transmitting). Restart the module.\n");
+        return false;
+    }
     printf("sd:\n");
     railOn();
     waitMs(250);            // card power-up
@@ -496,34 +558,115 @@ static void printModemNotes()
     }
 }
 
-// The screen, SD card and Wi-Fi are never used while this runs: commands run
-// one at a time and this one only talks to the modem.
-static bool cmdLte()
+static bool s_lteAttached = false;
+static bool s_lteSent = false;
+
+static bool lteJob()
 {
-    printf("lte: attaching (can take a few minutes)\n");
-    modemSetIdleHook(feedDogs);
-    feedDogs();
-    bool attached = modemSetup();
-    feedDogs();
+    s_lteAttached = modemSetup();
     printModemNotes();
-    bool sent = false;
-    if (!attached) {
+    if (!s_lteAttached) {
         printf("  FAIL  no network registration or no network time\n");
     } else {
         char signal[160];
         if (modemSignal(signal, sizeof(signal))) printf("  ok    attached: %s\n", signal);
         else                                     printf("  ok    attached (cell details not available)\n");
-        feedDogs();
         busArray buses;
-        sent = getData(buses);      // one HTTP POST, and its answer
+        s_lteSent = getData(buses);     // one HTTP POST, and its answer
         printModemNotes();
-        printf("  %s  test message: HTTP POST to %s%s\n", sent ? "ok  " : "FAIL", HTTP_HOST,
-               sent ? ", answer received" : ", no usable answer");
+        printf("  %s  test message: HTTP POST to %s%s\n", s_lteSent ? "ok  " : "FAIL", HTTP_HOST,
+               s_lteSent ? ", answer received" : ", no usable answer");
     }
-    feedDogs();
     printf("  radio off: %s\n", modemRadioOff() ? "ok" : "modem did not confirm");
-    printf("lte: %s\n", (attached && sent) ? "PASS" : "FAIL");
-    return attached && sent;
+    return s_lteAttached && s_lteSent;
+}
+
+// The screen, SD card and Wi-Fi are never used while this runs: commands run
+// one at a time and this one only talks to the modem.
+static bool cmdLte()
+{
+    static const uint32_t LTE_TIMEOUT_MS = 420000;  // registration can take 5 minutes, plus clock and message
+    if (s_modemHung) {
+        printf("lte: FAIL, the modem stopped answering earlier. Restart the module.\n");
+        return false;
+    }
+    printf("lte: attaching (can take a few minutes)\n");
+    s_lteAttached = false;
+    s_lteSent = false;
+    bool pass = false;
+    if (!runWithTimeout(lteJob, LTE_TIMEOUT_MS, pass)) {
+        s_modemHung = true;
+        printf("  FAIL  the modem stopped answering (no reply for %lu s). Is the module's supply strong enough\n"
+               "        for the radio? The modem is not used again until the module restarts.\n",
+               static_cast<unsigned long>(LTE_TIMEOUT_MS / 1000));
+        pass = false;
+    }
+    printf("lte: %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Speaker test (not part of the bring-up specification): two short tones at a
+// low level through the I2S amplifier. IO16 is high only while they play.
+static bool cmdSpk()
+{
+    static const int RATE = 16000;
+    static const int16_t LEVEL = 5000;              // of 32767: quiet, and little current on USB power
+    static const int TONES_HZ[] = { 600, 1200 };
+    static const int TONE_MS = 700;
+
+    printf("spk: two tones (600 Hz, then 1200 Hz)\n");
+    i2s_chan_handle_t tx = nullptr;
+    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    channel.auto_clear = true;                      // silence, not a stuck sample, if data runs out
+    if (i2s_new_channel(&channel, &tx, nullptr) != ESP_OK) {
+        printf("  FAIL  I2S could not start\n");
+        return false;
+    }
+    i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(RATE);
+    i2s_std_slot_config_t slot = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+    i2s_std_config_t cfg = {};
+    cfg.clk_cfg = clock;
+    cfg.slot_cfg = slot;
+    cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    cfg.gpio_cfg.bclk = PIN_I2S_BCLK;
+    cfg.gpio_cfg.ws = PIN_I2S_LRCLK;
+    cfg.gpio_cfg.dout = PIN_I2S_DATA;
+    cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
+    bool ok = i2s_channel_init_std_mode(tx, &cfg) == ESP_OK && i2s_channel_enable(tx) == ESP_OK;
+
+    if (ok) {
+        pinDrive(PIN_AMP_EN, 1);
+        vTaskDelay(pdMS_TO_TICKS(30));              // amplifier start-up
+        static int16_t block[320];                  // 10 ms, left and right
+        for (int hz : TONES_HZ) {
+            float phase = 0.0f;
+            const float step = 2.0f * static_cast<float>(M_PI) * hz / RATE;
+            for (int ms = 0; ms < TONE_MS && ok; ms += 10) {
+                for (int i = 0; i < 160; i++) {
+                    int16_t sample = static_cast<int16_t>(LEVEL * sinf(phase));
+                    phase += step;
+                    if (phase > 2.0f * static_cast<float>(M_PI)) phase -= 2.0f * static_cast<float>(M_PI);
+                    block[2 * i] = sample;
+                    block[2 * i + 1] = sample;
+                }
+                size_t written = 0;
+                ok = i2s_channel_write(tx, block, sizeof(block), &written, pdMS_TO_TICKS(200)) == ESP_OK;
+                feedDogs();
+            }
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+        pinDrive(PIN_AMP_EN, 0);
+        i2s_channel_disable(tx);
+    }
+    i2s_del_channel(tx);
+    pinDrive(PIN_AMP_EN, 0);
+    pinFloat(PIN_I2S_LRCLK);
+    pinFloat(PIN_I2S_BCLK);
+    pinFloat(PIN_I2S_DATA);
+    printf("  %s  %s. IO16 low again.\n", ok ? "ok  " : "FAIL",
+           ok ? "tones sent to the amplifier; you should have heard them" : "I2S did not accept the data");
+    return ok;
 }
 
 // Console input without blocking: one character, or -1 if there is none.
@@ -607,16 +750,23 @@ static void cmdSleep(const char* arg)
 
     printf("  IO10 low, IO0 high (3V3 OUT off), IO8 %s, IO1 low, IO16 low\n",
            keepCharging ? "held LOW: charging continues" : "released: charging off");
-    printf("  modem to its lowest power state, then sleeping. Wake by timer only.\n");
+    bool lowPower = false;
+    if (s_modemHung || !runWithTimeout(modemLowPower, 30000, lowPower) || !lowPower) {
+        s_modemHung = s_modemHung || !lowPower;
+        printf("  WARNING: the modem did not confirm its lowest power state; the sleep current may be high\n");
+    } else {
+        printf("  modem radio off\n");
+    }
+    printf("  sleeping now. Wake by timer only.\n");
     fflush(stdout);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // The watchdogs must not fire while the modem is shut down or during the sleep.
+    // The watchdogs must not fire during the sleep.
     esp_task_wdt_delete(nullptr);
     rtcWatchdogStop();
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    modemDeepSleep(static_cast<uint32_t>(seconds));
+    modemSleepNow(static_cast<uint32_t>(seconds));
 }
 
 static void cmdWdt()
@@ -670,6 +820,7 @@ static void cmdHelp()
            "  epd <pattern>   refresh the screen: white, black, checker, text\n"
            "  sd              mount, write, read back and delete a test file\n"
            "  lte             attach, print operator and signal, send one test message\n"
+           "  spk             two short tones through the speaker amplifier\n"
            "  sleep <s>       deep sleep for s seconds (measure the current at the battery connector)\n"
            "  wdt             hang on purpose to test the watchdog\n"
            "  auto            init, meas, ntc, sd, epd, lte with a pass/fail summary\n");
@@ -717,6 +868,8 @@ static void runCommand(char* line)
         cmdSd();
     } else if (!strcmp(line, "lte")) {
         cmdLte();
+    } else if (!strcmp(line, "spk")) {
+        cmdSpk();
     } else if (!strcmp(line, "sleep")) {
         cmdSleep(arg);
     } else if (!strcmp(line, "wdt")) {
@@ -771,7 +924,6 @@ extern "C" void app_main(void)
     watchdogsStart();
 
     initArduino();          // the screen library, the ADC and the SD card use the Arduino core
-    esp_log_level_set("gpio", ESP_LOG_WARN);
 
     esp_err_t nvs = nvs_flash_init();
     if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {

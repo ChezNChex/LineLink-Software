@@ -542,21 +542,20 @@ bool modemRadioOff(){
   return modemBegun && modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM);
 }
 
-void modemDeepSleep(uint32_t seconds){
-  if (seconds == 0) {
-    seconds = 1;
-  }
+bool modemLowPower(){
   // The modem powers up on its own, so it has to be started once before it can
   // be told to go to its lowest power state.
   if (!modemBegun && modem.begin(UART_NUM_1)) {
     modemBegun = true;
   }
+  return modemBegun && modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM);
+}
+
+void modemSleepNow(uint32_t seconds){
+  if (seconds == 0) {
+    seconds = 1;
+  }
   if (modemBegun) {
-    // Radio off first, or the modem keeps searching and draining the battery
-    // while the ESP32 sleeps. Failure is ignored: we are going to sleep anyway.
-    if (!modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM)) {
-      ESP_LOGW(TAG, "Could not switch the modem radio off before sleeping");
-    }
     modem.sleep(seconds, false);    // does not return: wakes up as a restart
   }
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);

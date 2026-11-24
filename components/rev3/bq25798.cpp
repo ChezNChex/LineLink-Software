@@ -99,27 +99,38 @@ static void ceLow()
     s_ceLow = true;
 }
 
+// gpio_config() sets a pin up as a plain GPIO, but logs a "conflict" warning
+// every time it is used on the same pin again. So it is used once per pin, and
+// later changes only touch the direction and the pulls.
+static uint64_t s_pinsSetUp = 0;
+
+static void pinSetUp(int pin, gpio_mode_t mode)
+{
+    const uint64_t bit = 1ULL << pin;
+    if (!(s_pinsSetUp & bit)) {
+        s_pinsSetUp |= bit;
+        gpio_config_t cfg = {};
+        cfg.pin_bit_mask = bit;
+        cfg.mode = mode;
+        cfg.pull_up_en = GPIO_PULLUP_DISABLE;       // never an internal pull on these pins
+        cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        cfg.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&cfg);
+        return;
+    }
+    gpio_set_direction(static_cast<gpio_num_t>(pin), mode);
+    gpio_set_pull_mode(static_cast<gpio_num_t>(pin), GPIO_FLOATING);
+}
+
 static void pinFloat(gpio_num_t pin)
 {
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << pin;
-    cfg.mode = GPIO_MODE_INPUT;
-    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&cfg);
+    pinSetUp(pin, GPIO_MODE_INPUT);
 }
 
 static void pinOutput(gpio_num_t pin, int level, gpio_mode_t mode = GPIO_MODE_OUTPUT)
 {
     gpio_set_level(pin, level);     // level first, so the pin never shows the other one
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << pin;
-    cfg.mode = mode;
-    cfg.pull_up_en = GPIO_PULLUP_DISABLE;       // never an internal pull on these pins
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&cfg);
+    pinSetUp(pin, mode);
     gpio_set_level(pin, level);
 }
 
@@ -234,6 +245,9 @@ static bool rawRead(uint8_t reg, uint8_t* data, int count)
     for (int attempt = 0; attempt < 3; ++attempt) {
         s_busError = false;
         i2cStart();
+        if (s_busError) {       // a line is stuck low (no pull-ups): no point clocking a whole transfer
+            return false;
+        }
         bool ok = writeByte(static_cast<uint8_t>(BQ_ADDR << 1)) && writeByte(reg);
         if (ok) {
             i2cStart();
@@ -261,6 +275,9 @@ static bool rawWrite(uint8_t reg, const uint8_t* data, int count)
     for (int attempt = 0; attempt < 3; ++attempt) {
         s_busError = false;
         i2cStart();
+        if (s_busError) {
+            return false;
+        }
         bool ok = writeByte(static_cast<uint8_t>(BQ_ADDR << 1)) && writeByte(reg);
         for (int i = 0; ok && i < count; ++i) ok = writeByte(data[i]);
         i2cStop();
@@ -765,6 +782,12 @@ void bqDump()
     }
     uint8_t reg[REG_LAST + 1] = {};
     bool any = false;
+    uint8_t part = 0;
+    if (!rd8(REG_PART, part)) {
+        printf("dump: charger does not answer at 0x%02X\n", BQ_ADDR);
+        if (!s_present) busOff();
+        return;
+    }
     printf("dump: charger registers 0x00..0x48 (reading 0x22..0x27 clears the flags)\n");
     for (int row = 0; row <= REG_LAST; row += 8) {
         printf("  0x%02X:", row);
