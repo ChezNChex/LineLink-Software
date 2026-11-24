@@ -22,6 +22,13 @@
 #define MAX_BUFFER_SIZE 20000
 
 bool modemSetup();
+// `hook` is called about once a second inside every long wait (network
+// registration, clock, HTTP answer), so the caller can feed its watchdogs.
+void modemSetIdleHook(void (*hook)());
+// Operator name and signal of the serving cell, as text. False if not available.
+bool modemSignal(char* text, size_t size);
+// Radio off (lowest power while awake). False if the modem refused or was never started.
+bool modemRadioOff();
 // Moves the notes collected since the last call into `out`, one per line
 // (network registration, clock corrections, why a fetch failed). Returns false
 // if there are none. For the SD log.

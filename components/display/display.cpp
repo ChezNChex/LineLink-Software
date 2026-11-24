@@ -249,7 +249,7 @@ static void drawDash(int32_t x, int32_t baseline, uint16_t colour)
 // 4. Screen layouts (display task only)
 // ===========================================================================
 
-enum class Kind : uint8_t { None = 0, Board, Message, Blank, LowBattery };
+enum class Kind : uint8_t { None = 0, Board, Message, Blank, LowBattery, Black, Checker, Lines };
 
 // Everything visible on a screen, normalised (validated, uppercased).
 // Zero-filled so screens can be compared with memcmp.
@@ -504,6 +504,54 @@ static void renderLowBattery()
     fillRect(left + wall + gap, top + wall + gap, chargeW, bodyH - 2 * (wall + gap), myColours.black);
 
     drawTextCentre(font, top + bodyH + space + font.cap, text, strlen(text), myColours.black);
+}
+
+// Bench pattern: squares that cross the middle of the panel both ways, so a
+// dead or swapped half shows at a glance.
+static void renderChecker()
+{
+    s_panel.clear();
+    const int32_t square = 96;      // 10 x 8 squares on 960 x 768
+    for (int32_t row = 0; row * square < cfg::H; row++)
+    {
+        for (int32_t col = 0; col * square < cfg::W; col++)
+        {
+            if ((row + col) % 2 == 0)
+            {
+                fillRect(col * square, row * square, square, square, myColours.black);
+            }
+        }
+    }
+}
+
+// Bench text screen: s.text holds up to DISPLAY_TEXT_LINES lines separated by
+// '\n', drawn left-aligned in the bar font. A line that is too wide is clipped.
+static void renderLines(const Screen& s)
+{
+    s_panel.clear();
+    const int32_t pitch = 116;
+    int count = 1;
+    for (const char* p = s.text; *p != '\0'; p++)
+    {
+        if (*p == '\n')
+        {
+            count++;
+        }
+    }
+    int32_t baseline = (cfg::H - ((count - 1) * pitch + FONT_BAR.cap)) / 2 + FONT_BAR.cap;
+    const char* line = s.text;
+    while (true)
+    {
+        const char* end = strchr(line, '\n');
+        size_t len = (end != nullptr) ? (size_t)(end - line) : strlen(line);
+        drawText(FONT_BAR, cfg::MARGIN, baseline, line, len, myColours.black);
+        baseline += pitch;
+        if (end == nullptr)
+        {
+            break;
+        }
+        line = end + 1;
+    }
 }
 
 // ===========================================================================
@@ -829,15 +877,16 @@ static bool drawMessageSequence(const Request& req, DisplayMode mode)
     {
         return false;
     }
-    if (req.screen.kind == Kind::LowBattery)
+    const char* what = "message";
+    switch (req.screen.kind)
     {
-        renderLowBattery();
+        case Kind::LowBattery: renderLowBattery(); what = "low battery"; break;
+        case Kind::Black:      s_panel.clear(myColours.black); what = "black"; break;
+        case Kind::Checker:    renderChecker(); what = "checkerboard"; break;
+        case Kind::Lines:      renderLines(req.screen); what = "text"; break;
+        default:               renderMessage(req.screen); break;
     }
-    else
-    {
-        renderMessage(req.screen);
-    }
-    panelUpdate(mode == DisplayMode::Slow, (req.screen.kind == Kind::LowBattery) ? "low battery" : "message");
+    panelUpdate(mode == DisplayMode::Slow, what);
     Lock l;
     S.fastCount = 0;
     return true;
@@ -909,7 +958,10 @@ static void process(const Request& req)
     {
         case Kind::Board:   complete = drawBoardSequence(req, mode); break;
         case Kind::Message:
-        case Kind::LowBattery: complete = drawMessageSequence(req, mode); break;
+        case Kind::LowBattery:
+        case Kind::Black:
+        case Kind::Checker:
+        case Kind::Lines:   complete = drawMessageSequence(req, mode); break;
         case Kind::Blank:   complete = drawBlankSequence(mode); break;
         default: break;
     }
@@ -1194,6 +1246,62 @@ bool displayBlank()
     Request req;
     memset(&req, 0, sizeof(req));
     req.screen.kind = Kind::Blank;
+    return submit(req);
+}
+
+bool displayBlack()
+{
+    if (!S.inited)
+    {
+        return false;
+    }
+    Request req;
+    memset(&req, 0, sizeof(req));
+    req.screen.kind = Kind::Black;
+    return submit(req);
+}
+
+bool displayChecker()
+{
+    if (!S.inited)
+    {
+        return false;
+    }
+    Request req;
+    memset(&req, 0, sizeof(req));
+    req.screen.kind = Kind::Checker;
+    return submit(req);
+}
+
+bool displayLines(const char* const lines[], int count)
+{
+    if (!S.inited || lines == nullptr)
+    {
+        return false;
+    }
+    Request req;
+    memset(&req, 0, sizeof(req));
+    req.screen.kind = Kind::Lines;
+
+    if (count > DISPLAY_TEXT_LINES)
+    {
+        count = DISPLAY_TEXT_LINES;
+    }
+    size_t used = 0;
+    for (int i = 0; i < count; i++)
+    {
+        const char* text = (lines[i] != nullptr) ? lines[i] : "";
+        if (i > 0 && used < cfg::MSG_MAX)
+        {
+            req.screen.text[used++] = '\n';
+        }
+        for (size_t k = 0; text[k] != '\0' && used < cfg::MSG_MAX; k++)
+        {
+            char c = toupper((unsigned char)text[k]);
+            req.screen.text[used++] = fontHas(c) ? c : ' ';   // characters the font lacks become spaces
+        }
+    }
+    req.screen.text[used] = '\0';
     return submit(req);
 }
 

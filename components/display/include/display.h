@@ -16,6 +16,7 @@
 // ---------------------------------------------------------------------------
 
 constexpr int DISPLAY_ROWS = 4;
+constexpr int DISPLAY_TEXT_LINES = 6;      // lines on the bench text screen
 
 // Fast  = normal refresh (0..50 C).
 // Slow  = full refresh, up to ~30 s when cold (-15..60 C).
@@ -98,6 +99,20 @@ bool displayBlank();
 // Low battery screen: a nearly empty battery symbol over "LOW BATTERY".
 // Drawn with a clean refresh, like a message.
 bool displayLowBattery();
+
+// ---------------------------------------------------------------------------
+// Bench patterns (drawn with a clean refresh, like a message)
+// ---------------------------------------------------------------------------
+
+// All black. (displayBlank() is all white.)
+bool displayBlack();
+
+// Checkerboard of 96-pixel squares across both halves of the panel.
+bool displayChecker();
+
+// Up to DISPLAY_TEXT_LINES lines of text, left-aligned, about 16 characters
+// each (A-Z 0-9 space + - . / :). All lines together: 96 characters at most.
+bool displayLines(const char* const lines[], int count);
 
 // ---------------------------------------------------------------------------
 // Testing only

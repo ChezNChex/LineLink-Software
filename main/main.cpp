@@ -1,221 +1,748 @@
+// Walter-Link rev 3 bring-up firmware.
+//
+// A bench test driven from a serial console on the module's USB-C port. It
+// proves the board works: charger, charging, temperatures, screen, SD card,
+// LTE and sleep current. It is NOT the product firmware, and it does not run
+// on rev 2 boards (different charger, different pins).
+//
+// At start it runs the charger start-up sequence by itself, prints the result
+// and waits for commands. Type "help" for the list.
+
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
-#include <cstdarg>
 #include <cstring>
-#include <string>
-#include <vector>
-#include <ctime>
-#include <algorithm>
-#include <sys/time.h>
-#include "modemSetup.h"
-#include "SD_Logging.h"
-#include "display.h"
-#include "display_adapter.h"
-#include "esp32-hal.h"   // initArduino()
-#include "esp_attr.h"
-#include "esp_heap_caps.h"
-#include "esp_timer.h"
+#include <unistd.h>
+
+#include <Arduino.h>
+#include <FS.h>
+#include <SD_MMC.h>
+
+#include "driver/gpio.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
-#include "driver/gpio.h"
-#include "powerLog.h"
+#include "esp_task_wdt.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "hal/wdt_hal.h"
+#include "soc/rtc.h"
 
-busArray array;
+#include "bq25798.h"
+#include "ntc.h"
+#include "display.h"
+#include "modemSetup.h"
 
-std::string timeStamp;
+static const char* FW_VERSION = "BENCH 1.0";
 
-int counter = 0;        // minutes since the last fetch
-int dataCounter = 0;    // minutes between fetches
+// ---- Pins (rev 3) -----------------------------------------------------------------------
+// Charger pins (IO1, IO2, IO42, IO8) are in bq25798.cpp; screen pins in display.cpp.
+static const gpio_num_t PIN_3V3_EN     = GPIO_NUM_0;    // low = 3V3 OUT on (screen switch, SD card, screen thermistor)
+static const gpio_num_t PIN_CHG_INT    = GPIO_NUM_9;    // charger interrupt: not used, registers are polled
+static const gpio_num_t PIN_SCREEN_PWR = GPIO_NUM_10;   // screen power switch, high = on
+static const gpio_num_t PIN_AMP_EN     = GPIO_NUM_16;   // audio amplifier enable: kept low
+static const int        PIN_SD_CMD     = 4;
+static const int        PIN_SD_CLK     = 5;
+static const int        PIN_SD_DAT0    = 6;
+static const int        PIN_SCREEN_NTC = 7;             // ADC1 channel 6, never an internal pull
+static const gpio_num_t SCREEN_PINS[]  = { GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_39, GPIO_NUM_40,
+                                           GPIO_NUM_41, GPIO_NUM_11, GPIO_NUM_38 };
 
-// Minute (Unix time / 60) of the board most recently sent to the display.
-static time_t shownMinute = 0;
+// ---- Limits -------------------------------------------------------------------------------
+static const uint32_t RTC_WDT_MS = 60000;           // the task watchdog (30 s, in sdkconfig) fires first
+static const int      GUARD_PERIOD_MS = 5000;
+static const float    NTC_OPEN_V = 2.9f;            // above: unplugged, or colder than -21 C
+static const float    NTC_SHORT_V = 0.29f;          // below: fault
+static const int      NTC_SAMPLES = 16;
+static const float    NTC_CAL_MAX_C = 5.0f;         // a larger correction than this means something else is wrong
+static const float    ESP_SELF_HEAT_C = 15.0f;      // taken off the ESP32's own temperature when it is the only reading
+static const uint32_t EPD_TIMEOUT_MS = 150000;
 
-// Timing of the minute change. The ESP clock (internal RC oscillator in light
-// sleep) only decides when to wake; the modem's network clock decides when the
-// new minute has actually started, so the display never changes early.
-static const int64_t  WAKE_EARLY_MS = 1500;      // wake this long before the minute, then watch the modem clock
-static const int64_t  MIN_SLEEP_MS = 500;        // shorter than this is not worth a light sleep
-static const uint32_t TICK_TIMEOUT_MS = 5000;    // extra time allowed for the modem to reach the minute
+static bool  s_railOn = false;          // 3V3 OUT is on
+static bool  s_railManual = false;      // switched on by "rail on": commands leave it on
+static bool  s_displayStarted = false;
+static bool  s_displayStuck = false;
+static float s_ntcOffsetC = 0.0f;       // one-point calibration, from NVS
 
-// ---- Service hours ------------------------------------------------------------------
-// Buses run Monday to Saturday; fetching happens from 4:00 up to 22:59.
-static const int SERVICE_START_HOUR = 4;
-static const int SERVICE_LAST_HOUR  = 22;
-static const int NO_BUS_FETCH_MIN   = 5;         // fetch interval while the page lists no buses
+// ---- Watchdogs ------------------------------------------------------------------------------
+static wdt_hal_context_t s_rtcWdt;      // RTC watchdog: resets the whole chip, RTC domain included
 
-// ---- Battery protection ----------------------------------------------------------------
-// Below BATT_LOW_V (and not being charged) the sign shows the low battery
-// screen, switches everything off and sleeps. It checks again every
-// LOW_BATT_SLEEP_MIN minutes and only starts again at BATT_OK_V.
-static const float BATT_LOW_V = 3.40f;           // per cell
-static const float BATT_OK_V  = 3.60f;           // per cell
-static const float CHARGING_A = 0.05f;           // more than this into the battery counts as charging
-static const int   LOW_CONFIRM_READS = 2;        // minutes in a row below BATT_LOW_V while running
-static const int   LOW_BATT_SLEEP_MIN = 30;
+static void feedDogs()
+{
+    esp_task_wdt_reset();
+    wdt_hal_write_protect_disable(&s_rtcWdt);
+    wdt_hal_feed(&s_rtcWdt);
+    wdt_hal_write_protect_enable(&s_rtcWdt);
+}
 
-// Taken off the ESP32's own temperature when it is the only reading there is.
-static const float ESP_SELF_HEAT_C = 15.0f;
+static void rtcWatchdogStop()
+{
+    wdt_hal_write_protect_disable(&s_rtcWdt);
+    wdt_hal_disable(&s_rtcWdt);
+    wdt_hal_write_protect_enable(&s_rtcWdt);
+}
 
-// ---- Failures ------------------------------------------------------------------------------
-static const int FETCH_FAILS_FOR_MESSAGE = 3;    // failed fetches in a row before the board is replaced by a message
-static const int FETCH_FAILS_FOR_RESTART = 15;   // ...and before the sign restarts (which restarts the modem)
-// Minutes asleep before each restart after a failure: longer every time in a
-// row, so a sign with no signal does not drain its battery retrying.
-static const int BACKOFF_MIN[] = { 1, 5, 15, 30, 60 };
-static const int BACKOFF_STEPS = sizeof(BACKOFF_MIN) / sizeof(BACKOFF_MIN[0]);
+static void waitMs(uint32_t ms)
+{
+    while (ms > 0) {
+        uint32_t step = ms > 200 ? 200 : ms;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        ms -= step;
+        feedDogs();
+    }
+}
 
-static const gpio_num_t PIN_3V3_ENABLE = GPIO_NUM_0;    // Walter 3V3 output: LOW = on (display and SD card)
-static const gpio_num_t PIN_PCB_ENABLE = GPIO_NUM_10;   // display PCB: HIGH = on
+static void watchdogsStart()
+{
+    esp_task_wdt_add(nullptr);          // this task; timeout and panic are set in sdkconfig.defaults
 
-// Kept across restarts and deep sleep (not across loss of power).
-static const uint32_t PERSIST_MAGIC = 0x4C4C5431;   // "LLT1"
-struct Persist {
-    uint32_t magic;
-    uint8_t  failCount;       // failures in a row; cleared by a successful fetch
-    uint8_t  lowBatt;         // sleeping because the battery is low
-    uint8_t  lowBattShown;    // the low battery screen is on the display
-    uint8_t  pad;
+    // Only the console task feeds this one. Its time is counted in ticks of the slow clock.
+    const uint32_t ticks = static_cast<uint32_t>(static_cast<uint64_t>(RTC_WDT_MS) * rtc_clk_slow_freq_get_hz() / 1000);
+    wdt_hal_init(&s_rtcWdt, WDT_RWDT, 0, false);
+    wdt_hal_write_protect_disable(&s_rtcWdt);
+    wdt_hal_config_stage(&s_rtcWdt, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_RTC);
+    wdt_hal_enable(&s_rtcWdt);
+    wdt_hal_write_protect_enable(&s_rtcWdt);
+}
+
+// ---- Pins ---------------------------------------------------------------------------------------
+static void pinFloat(int pin)
+{
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << pin;
+    cfg.mode = GPIO_MODE_INPUT;
+    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+}
+
+static void pinDrive(gpio_num_t pin, int level)
+{
+    gpio_set_level(pin, level);         // level first, so the pin never shows the other one
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << pin;
+    cfg.mode = GPIO_MODE_OUTPUT;
+    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+    gpio_set_level(pin, level);
+}
+
+// Everything off and safe. Called first after any reset; also releases the
+// pins that were held through a deep sleep.
+static void pinsSafe()
+{
+    bqPinsSafe();                       // IO8 high (charging off), IO1 low, I2C released
+
+    pinDrive(PIN_SCREEN_PWR, 0);
+    gpio_hold_dis(PIN_SCREEN_PWR);
+    pinDrive(PIN_3V3_EN, 1);
+    gpio_hold_dis(PIN_3V3_EN);
+    pinDrive(PIN_AMP_EN, 0);
+    gpio_hold_dis(PIN_AMP_EN);
+    pinFloat(PIN_CHG_INT);
+    pinFloat(PIN_SCREEN_NTC);
+    s_railOn = false;
+}
+
+// 3V3 OUT on, with time to settle if it was off.
+static void railOn()
+{
+    if (!s_railOn) {
+        pinDrive(PIN_3V3_EN, 0);
+        s_railOn = true;
+        vTaskDelay(pdMS_TO_TICKS(30));  // 10 ms or more before the thermistor is read
+    }
+}
+
+// 3V3 OUT off again, unless "rail on" asked for it to stay on.
+static void railRelease()
+{
+    if (s_railManual) {
+        pinDrive(PIN_3V3_EN, 0);        // the screen code switches it off after a refresh
+        s_railOn = true;
+    } else {
+        pinDrive(PIN_3V3_EN, 1);
+        s_railOn = false;
+    }
+}
+
+// ---- Temperatures -------------------------------------------------------------------------------
+struct ScreenNtc {
+    float volts;
+    float celsius;          // NAN unless status is nullptr
+    const char* status;     // nullptr = valid reading
 };
-static RTC_NOINIT_ATTR Persist persist;
 
-static bool haveData = false;       // at least one fetch has succeeded since start-up
-static int  fetchFailures = 0;      // failed fetches in a row
-static bool sdMounted = false;
-static bool sdTried = false;
-static bool displayStarted = false;
-static bool battRecovered = false;  // woke from the low battery sleep on this start
-static int  lowBattReads = 0;
-static int  clockFallbacks = 0;     // minutes in a row timed by the ESP clock
+static ScreenNtc readScreenNtc(bool withOffset = true)
+{
+    const bool wasOn = s_railOn;
+    railOn();
+    analogSetPinAttenuation(PIN_SCREEN_NTC, ADC_11db);      // full 0..3.3 V range, calibrated from eFuse
+    uint32_t sum = 0;
+    for (int i = 0; i < NTC_SAMPLES; i++) {
+        sum += analogReadMilliVolts(PIN_SCREEN_NTC);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    ScreenNtc r = {};
+    r.volts = (sum / static_cast<float>(NTC_SAMPLES)) / 1000.0f;
+    r.celsius = NAN;
+    if (r.volts > NTC_OPEN_V) {
+        r.status = "unplugged, or colder than -21 C";
+    } else if (r.volts < NTC_SHORT_V) {
+        r.status = "FAULT (shorted)";
+    } else {
+        float c = ntcCelsius(NTC_SCREEN_KOHM, screenNtcKohm(r.volts));
+        if (std::isnan(c)) {
+            r.status = "out of range";
+        } else {
+            r.celsius = c + (withOffset ? s_ntcOffsetC : 0.0f);
+        }
+    }
+    if (!wasOn) {
+        railRelease();      // leave the supply as it was found
+    }
+    return r;
+}
 
-static void rebootIfDisplayStuck();
-static void logEvent(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ntcOffsetLoad()
+{
+    nvs_handle_t h;
+    if (nvs_open("bench", NVS_READONLY, &h) == ESP_OK) {
+        int32_t milli = 0;
+        if (nvs_get_i32(h, "ntc_off_mC", &milli) == ESP_OK) {
+            s_ntcOffsetC = milli / 1000.0f;
+        }
+        nvs_close(h);
+    }
+}
 
-// Passes the temperature to the display, which picks its refresh mode from it
-// and refuses to draw outside the panel's range (below -15 C or above 60 C).
-// The display never draws without a temperature: it could be too cold.
-//   1. Board thermistor: the real reading; fast refresh allowed.
-//   2. Charger chip temperature, if the thermistor has no valid reading.
-//   3. The ESP32's own temperature, if the charger is not answering at all.
-//      The chip runs warmer than its surroundings, so ESP_SELF_HEAT_C is taken
-//      off: it must read above 0 C before anything is drawn.
-// 2 and 3 are rough, so the slow refresh (good for the whole range) is used.
-// With no reading at all, drawing is blocked.
-static void updateTemperature(){
-    float celsius = 0;
-    const char* source = "thermistor";
-    bool known = powerTemperature(celsius);
-    bool have = known;
-    if (!have && powerDieTemperature(celsius)) {
-        have = true;
-        source = "no thermistor reading; charger chip";
+static bool ntcOffsetStore(float offsetC)
+{
+    nvs_handle_t h;
+    if (nvs_open("bench", NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    bool ok = nvs_set_i32(h, "ntc_off_mC", static_cast<int32_t>(lroundf(offsetC * 1000.0f))) == ESP_OK &&
+              nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    return ok;
+}
+
+// ---- Commands -----------------------------------------------------------------------------------
+
+static bool cmdInit()
+{
+    BqInitResult r;
+    feedDogs();
+    return bqInit(r);
+}
+
+static void printMeas(const BqMeas& m)
+{
+    printf("  battery           %d mV\n", m.vbatMv);
+    printf("  system            %d mV\n", m.vsysMv);
+    printf("  input             %d mV, power %s\n", m.vinMv, m.powerGood ? "good" : "not good");
+    printf("  battery current   %+d mA (+ = charging)\n", m.ibatMa);
+    printf("  charge state      %d %s, IO8 %s\n", m.chargeState, bqChargeStateName(m.chargeState),
+           bqCharging() ? "low (enabled)" : "high (off)");
+    if (std::isnan(m.boardC)) printf("  board thermistor  no valid reading\n");
+    else                      printf("  board thermistor  %.1f C\n", m.boardC);
+    printf("  charger chip      %.1f C\n", m.dieC);
+    if (m.fault0 || m.fault1) printf("  FAULTS            0x20 = 0x%02X, 0x21 = 0x%02X\n", m.fault0, m.fault1);
+}
+
+static bool cmdMeas()
+{
+    BqMeas m;
+    bool charger = bqMeasure(m);
+    printf("meas:\n");
+    if (charger) {
+        printMeas(m);
+    } else {
+        printf("  charger           %s\n", bqPresent() ? "measurement FAILED" : "not answering (run init)");
+    }
+    ScreenNtc n = readScreenNtc();
+    if (n.status) printf("  screen thermistor %.3f V: %s\n", n.volts, n.status);
+    else          printf("  screen thermistor %.3f V, %.1f C (offset %+.2f C)\n", n.volts, n.celsius, s_ntcOffsetC);
+    float chip = temperatureRead();
+    if (std::isnan(chip)) printf("  ESP32 chip        no reading\n");
+    else                  printf("  ESP32 chip        %.1f C\n", chip);
+    return charger;
+}
+
+static bool cmdNtc()
+{
+    ScreenNtc n = readScreenNtc();
+    if (n.status) {
+        printf("ntc: %.3f V: %s\n", n.volts, n.status);
+        return false;
+    }
+    printf("ntc: %.3f V, %.1f C (offset %+.2f C included)\n", n.volts, n.celsius, s_ntcOffsetC);
+    return true;
+}
+
+static void cmdNtcCal(const char* arg)
+{
+    char* end = nullptr;
+    float actual = strtof(arg, &end);
+    if (end == arg || actual < -40.0f || actual > 125.0f) {
+        printf("ntccal: give the real temperature in C, for example: ntccal 23.4\n");
+        return;
+    }
+    ScreenNtc n = readScreenNtc(false);
+    if (n.status) {
+        printf("ntccal: no valid reading (%.3f V: %s); nothing stored\n", n.volts, n.status);
+        return;
+    }
+    float offset = actual - n.celsius;
+    if (fabsf(offset) > NTC_CAL_MAX_C) {
+        printf("ntccal: reads %.1f C, you gave %.1f C. A %.1f C correction is too large; nothing stored\n",
+               n.celsius, actual, offset);
+        return;
+    }
+    if (!ntcOffsetStore(offset)) {
+        printf("ntccal: could not store the offset\n");
+        return;
+    }
+    s_ntcOffsetC = offset;
+    printf("ntccal: read %.2f C without offset, offset %+.2f C stored\n", n.celsius, offset);
+}
+
+static void cmdRail(bool on)
+{
+    s_railManual = on;
+    if (on) {
+        railOn();
+    } else {
+        railRelease();
+    }
+    printf("rail: IO0 %s, 3V3 OUT %s\n", on ? "low" : "high", on ? "on" : "off");
+}
+
+// Picks the temperature for the screen. Only the screen thermistor allows the
+// fast refresh; the fall-backs are rough, so they force the slow one. With no
+// reading at all the screen is not refreshed: it could be too cold.
+static void setScreenTemperature()
+{
+    ScreenNtc n = readScreenNtc();
+    float celsius = n.celsius;
+    const char* source = "screen thermistor";
+    bool exact = n.status == nullptr;
+    bool have = exact;
+    if (!have) {
+        BqMeas m;
+        if (bqMeasure(m) && !std::isnan(m.boardC)) {
+            celsius = m.boardC;
+            have = true;
+            source = "board thermistor (screen thermistor has no reading)";
+        }
     }
     if (!have) {
         float chip = temperatureRead();
         if (!std::isnan(chip) && chip > -60.0f && chip < 130.0f) {
             celsius = chip - ESP_SELF_HEAT_C;
             have = true;
-            source = "charger not answering; ESP32 chip less self-heating allowance";
+            source = "ESP32 chip less 15 C (no thermistor reading)";
         }
     }
     if (have) {
         displaySetTemperature(static_cast<int>(lroundf(celsius)));
+        printf("  temperature for the refresh: %.1f C from the %s\n", celsius, source);
     } else {
         displayClearTemperature();
+        printf("  no temperature reading at all\n");
     }
-    displayTestForceSlow(!known);
+    displayTestForceSlow(!exact);
+}
 
-    // Log every change of refresh mode, with the reading that caused it.
-    static bool modeLogged = false;
-    static DisplayMode lastMode = DisplayMode::Blocked;
-    DisplayMode mode = displayGetMode();
-    if (!modeLogged || mode != lastMode) {
-        modeLogged = true;
-        lastMode = mode;
-        char reading[96];
-        if (have) {
-            snprintf(reading, sizeof(reading), "%s %.1f C", source, celsius);
+static bool cmdEpd(const char* pattern)
+{
+    const bool white = strcmp(pattern, "white") == 0;
+    const bool black = strcmp(pattern, "black") == 0;
+    const bool checker = strcmp(pattern, "checker") == 0;
+    const bool text = strcmp(pattern, "text") == 0;
+    if (!white && !black && !checker && !text) {
+        printf("epd: patterns are white, black, checker, text\n");
+        return false;
+    }
+    if (s_displayStuck) {
+        printf("epd: FAIL, the screen did not answer earlier. Check the cable and restart.\n");
+        return false;
+    }
+    printf("epd %s:\n", pattern);
+
+    // Measured before the screen is powered, so the text screen shows resting values.
+    char lines[DISPLAY_TEXT_LINES][24];
+    const char* linePtrs[DISPLAY_TEXT_LINES] = {};
+    int lineCount = 0;
+    if (text) {
+        BqMeas m;
+        bool charger = bqMeasure(m);
+        ScreenNtc n = readScreenNtc();
+        snprintf(lines[lineCount++], sizeof(lines[0]), "WALTER-LINK REV 3");
+        snprintf(lines[lineCount++], sizeof(lines[0]), "FW %s", FW_VERSION);
+        if (charger) {
+            snprintf(lines[lineCount++], sizeof(lines[0]), "BAT %.3f V", m.vbatMv / 1000.0);
+            snprintf(lines[lineCount++], sizeof(lines[0]), "SYS %.3f V", m.vsysMv / 1000.0);
+            snprintf(lines[lineCount++], sizeof(lines[0]), "IN %.2f V", m.vinMv / 1000.0);
         } else {
-            snprintf(reading, sizeof(reading), "no temperature reading at all");
+            snprintf(lines[lineCount++], sizeof(lines[0]), "NO CHARGER");
         }
-        const char* what = mode == DisplayMode::Fast ? "fast refresh"
-                         : mode == DisplayMode::Slow ? "slow refresh"
-                         : (have ? "NOT UPDATING, outside the panel's temperature range"
-                                 : "NOT UPDATING, it could be too cold");
-        logEvent("display: %s (%s)", what, reading);
+        if (n.status) snprintf(lines[lineCount++], sizeof(lines[0]), "SCREEN NTC ---");
+        else          snprintf(lines[lineCount++], sizeof(lines[0]), "SCREEN %.1f C", n.celsius);
+        for (int i = 0; i < lineCount; i++) linePtrs[i] = lines[i];
     }
-}
 
-static bool sdLogSink(const char* text){
-    return fileWrite(text);
-}
-
-// One event line: always to the console, and to the SD card with the date and
-// time in front (or "no clock" before the modem has given the time).
-static void logEvent(const char* fmt, ...){
-    char message[200];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(message, sizeof(message), fmt, ap);
-    va_end(ap);
-    ESP_LOGI("EVENT", "%s", message);
-    if (!sdMounted) {
-        return;
+    // Power: 3V3 OUT on, 10 ms or more, then the screen switch (done by the screen code).
+    railOn();
+    if (!s_displayStarted) {
+        s_displayStarted = displayInit();
+        if (!s_displayStarted) {
+            printf("  FAIL  screen task could not start\n");
+            railRelease();
+            return false;
+        }
     }
-    char stamp[24];
-    time_t now = time(nullptr);
-    if (now > 1700000000) {
-        struct tm local;
-        localtime_r(&now, &local);
-        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+    setScreenTemperature();
+    if (displayGetMode() == DisplayMode::Blocked) {
+        printf("  FAIL  not refreshing: no temperature, or outside the panel's -15..60 C range\n");
+        if (displayWaitIdle(1000)) {
+            displayPowerOff();
+        }
+        railRelease();
+        return false;
+    }
+    printf("  refresh mode: %s\n", displayGetMode() == DisplayMode::Fast ? "fast" : "slow");
+
+    const int64_t t0 = esp_timer_get_time();
+    bool accepted = white ? displayBlank() : black ? displayBlack() : checker ? displayChecker()
+                  : displayLines(linePtrs, lineCount);
+    bool done = false;
+    while (accepted && !done) {
+        feedDogs();
+        done = displayWaitIdle(250);
+        if (!done && (!displayIsHealthy() || (esp_timer_get_time() - t0) / 1000 > EPD_TIMEOUT_MS)) {
+            break;
+        }
+    }
+    const long ms = static_cast<long>((esp_timer_get_time() - t0) / 1000);
+
+    if (done) {
+        printf("  ok    refreshed in %ld ms (includes powering the panel up)\n", ms);
+        displayPowerOff();      // control lines low, IO10 low, then 3V3 OUT off
     } else {
-        snprintf(stamp, sizeof(stamp), "no clock");
+        // The panel library is stuck waiting for the busy line; it cannot be
+        // stopped, so only the power is cut.
+        s_displayStuck = true;
+        printf("  FAIL  %s after %ld ms (no answer on the busy line IO38?)\n",
+               accepted ? "screen did not finish" : "request refused", ms);
+        pinDrive(PIN_SCREEN_PWR, 0);
     }
-    char line[240];
-    snprintf(line, sizeof(line), "[%s] %s", stamp, message);
-    fileWrite(line);
+    railRelease();
+    return done;
 }
 
-// Mounts the SD card once per start. railOn = the display has already
-// switched the shared 3V3 output on.
-static void mountSd(bool railOn){
-    if (sdTried) {
-        return;
+static bool cmdSd()
+{
+    static const char* PATH = "/r3test.txt";
+    printf("sd:\n");
+    railOn();
+    waitMs(250);            // card power-up
+    SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_DAT0);
+    feedDogs();
+    bool ok = SD_MMC.begin("/sdcard", true /* 1-bit */, false, SDMMC_FREQ_DEFAULT);
+    feedDogs();
+    if (!ok) {
+        printf("  FAIL  card did not mount (no card, or not FAT32)\n");
+    } else {
+        printf("  ok    mounted, %llu MB\n", SD_MMC.cardSize() / (1024ULL * 1024ULL));
+        char sent[64];
+        snprintf(sent, sizeof(sent), "walter-link rev3 %lld", static_cast<long long>(esp_timer_get_time()));
+        File out = SD_MMC.open(PATH, FILE_WRITE);
+        bool wrote = out && out.print(sent) == strlen(sent);
+        if (out) out.close();
+        File in = SD_MMC.open(PATH, FILE_READ);
+        String got = in ? in.readString() : String("");
+        if (in) in.close();
+        bool match = wrote && got == sent;
+        bool removed = SD_MMC.remove(PATH) && !SD_MMC.exists(PATH);
+        printf("  %s  write\n", wrote ? "ok  " : "FAIL");
+        printf("  %s  read back %s\n", match ? "ok  " : "FAIL", match ? "matches" : "does NOT match");
+        printf("  %s  delete\n", removed ? "ok  " : "FAIL");
+        ok = wrote && match && removed;
+        SD_MMC.end();
     }
-    sdTried = true;
-    sdMounted = SDInitialize(railOn);
+    // No pull-ups left on the card pins once its supply goes off.
+    pinFloat(PIN_SD_CMD);
+    pinFloat(PIN_SD_CLK);
+    pinFloat(PIN_SD_DAT0);
+    railRelease();
+    printf("sd: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
-// Writes the modem's collected notes (registration, clock, fetch errors) to the log.
-static void logModemEvents(){
+static void printModemNotes()
+{
     std::string notes;
-    if (!modemTakeEvents(notes)) {
-        return;
-    }
-    size_t start = 0;
-    while (start < notes.size()) {
-        size_t end = notes.find('\n', start);
-        if (end == std::string::npos) {
-            end = notes.size();
-        }
-        if (end > start) {
-            logEvent("%s", notes.substr(start, end - start).c_str());
-        }
-        start = end + 1;
+    if (modemTakeEvents(notes)) {
+        printf("%s", notes.c_str());
     }
 }
 
-static const char* resetName(){
+// The screen, SD card and Wi-Fi are never used while this runs: commands run
+// one at a time and this one only talks to the modem.
+static bool cmdLte()
+{
+    printf("lte: attaching (can take a few minutes)\n");
+    modemSetIdleHook(feedDogs);
+    feedDogs();
+    bool attached = modemSetup();
+    feedDogs();
+    printModemNotes();
+    bool sent = false;
+    if (!attached) {
+        printf("  FAIL  no network registration or no network time\n");
+    } else {
+        char signal[160];
+        if (modemSignal(signal, sizeof(signal))) printf("  ok    attached: %s\n", signal);
+        else                                     printf("  ok    attached (cell details not available)\n");
+        feedDogs();
+        busArray buses;
+        sent = getData(buses);      // one HTTP POST, and its answer
+        printModemNotes();
+        printf("  %s  test message: HTTP POST to %s%s\n", sent ? "ok  " : "FAIL", HTTP_HOST,
+               sent ? ", answer received" : ", no usable answer");
+    }
+    feedDogs();
+    printf("  radio off: %s\n", modemRadioOff() ? "ok" : "modem did not confirm");
+    printf("lte: %s\n", (attached && sent) ? "PASS" : "FAIL");
+    return attached && sent;
+}
+
+// Console input without blocking: one character, or -1 if there is none.
+static int readChar()
+{
+    char c;
+    return read(STDIN_FILENO, &c, 1) == 1 ? static_cast<unsigned char>(c) : -1;
+}
+
+static void cmdMon(const char* arg)
+{
+    int seconds = atoi(arg);
+    if (seconds < 1) seconds = 5;
+    if (seconds > 3600) seconds = 3600;
+    printf("mon: one line every %d s, any key stops\n", seconds);
+    printf("s,battery_mV,system_mV,input_mV,battery_mA,charge_state,io8_low,board_C,charger_chip_C,screen_C,esp32_C\n");
+    const int64_t start = esp_timer_get_time();
+    while (true) {
+        BqMeas m;
+        bool charger = bqMeasure(m);
+        ScreenNtc n = readScreenNtc();
+        float chip = temperatureRead();
+        printf("%lld,", static_cast<long long>((esp_timer_get_time() - start) / 1000000));
+        if (charger) printf("%d,%d,%d,%d,%d,%d,%.1f,%.1f,", m.vbatMv, m.vsysMv, m.vinMv, m.ibatMa, m.chargeState,
+                            bqCharging() ? 1 : 0, m.boardC, m.dieC);
+        else         printf(",,,,,%d,,,", bqCharging() ? 1 : 0);
+        if (n.status) printf(",");
+        else          printf("%.1f,", n.celsius);
+        printf("%.1f\n", chip);
+        fflush(stdout);
+        for (int waited = 0; waited < seconds * 1000; waited += 50) {
+            if (readChar() >= 0) {
+                printf("mon: stopped\n");
+                return;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            feedDogs();
+        }
+    }
+}
+
+// Section 7 of the specification, then deep sleep. Does not return.
+static void cmdSleep(const char* arg)
+{
+    int seconds = atoi(arg);
+    if (seconds < 1) {
+        printf("sleep: give the time in seconds, for example: sleep 60\n");
+        return;
+    }
+    printf("sleep: preparing for %d s of deep sleep\n", seconds);
+
+    if (s_displayStarted && !s_displayStuck && displayWaitIdle(1000)) {
+        displayPowerOff();
+    }
+    feedDogs();
+    const bool keepCharging = bqPrepareSleep();     // measurement off, watchdog bits checked, I2C released, IO1 low
+
+    pinDrive(PIN_SCREEN_PWR, 0);
+    gpio_hold_en(PIN_SCREEN_PWR);
+    pinDrive(PIN_3V3_EN, 1);                        // 3V3 OUT off, held through the sleep
+    gpio_hold_en(PIN_3V3_EN);
+    s_railOn = false;
+    if (keepCharging) {
+        gpio_hold_en(GPIO_NUM_8);                   // stays low: charging continues
+    } else {
+        pinFloat(8);                                // the board's pull-up keeps charging off
+    }
+    gpio_hold_en(GPIO_NUM_1);                       // I2C pull-up supply stays low
+    pinDrive(PIN_AMP_EN, 0);
+    gpio_hold_en(PIN_AMP_EN);
+
+    // Nothing may pull up or drive high into parts whose supply is now off.
+    pinFloat(PIN_SD_CMD);
+    pinFloat(PIN_SD_CLK);
+    pinFloat(PIN_SD_DAT0);
+    pinFloat(PIN_CHG_INT);
+    pinFloat(PIN_SCREEN_NTC);
+    for (gpio_num_t pin : SCREEN_PINS) {
+        pinFloat(pin);
+    }
+
+    printf("  IO10 low, IO0 high (3V3 OUT off), IO8 %s, IO1 low, IO16 low\n",
+           keepCharging ? "held LOW: charging continues" : "released: charging off");
+    printf("  modem to its lowest power state, then sleeping. Wake by timer only.\n");
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // The watchdogs must not fire while the modem is shut down or during the sleep.
+    esp_task_wdt_delete(nullptr);
+    rtcWatchdogStop();
+
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    modemDeepSleep(static_cast<uint32_t>(seconds));
+}
+
+static void cmdWdt()
+{
+    printf("wdt: hanging on purpose. The task watchdog should reset the module within about 30 s,\n");
+    printf("     and init should then run again with the charger still at 3.60 V.\n");
+    fflush(stdout);
+    volatile bool hang = true;
+    while (hang) {
+        // no watchdog feed
+    }
+}
+
+static void cmdAuto()
+{
+    struct Result { const char* name; bool pass; };
+    Result results[6];
+    int count = 0;
+    printf("auto: init, meas, ntc, sd, epd, lte\n");
+    results[count++] = { "init", cmdInit() };
+    results[count++] = { "meas", cmdMeas() };
+    results[count++] = { "ntc",  cmdNtc() };
+    results[count++] = { "sd",   cmdSd() };
+    results[count++] = { "epd",  cmdEpd("text") };
+    results[count++] = { "lte",  cmdLte() };
+
+    printf("\nauto: summary\n");
+    bool all = true;
+    for (int i = 0; i < count; i++) {
+        printf("  %s  %s\n", results[i].pass ? "PASS" : "FAIL", results[i].name);
+        all = all && results[i].pass;
+    }
+    if (!results[0].pass && bqCharging()) {     // cannot happen; checked because it must not
+        bqChargeOff("init failed");
+    }
+    printf("  IO8 is %s\n", bqCharging() ? "low: charging enabled" : "high: charging off");
+    printf("auto: %s\n", all ? "ALL PASS" : "FAILED");
+}
+
+static void cmdHelp()
+{
+    printf("Commands:\n"
+           "  init            charger start-up sequence, every step with its read-back\n"
+           "  dump            charger registers 0x00..0x48, raw and decoded\n"
+           "  meas            one measurement: voltages, current, charge state, temperatures\n"
+           "  chg on|off      charging on (if allowed) or off\n"
+           "  mon <s>         meas every s seconds as CSV, any key stops\n"
+           "  ntc             screen thermistor volts and temperature\n"
+           "  ntccal <C>      store an offset so the screen thermistor reads <C> now\n"
+           "  rail on|off     3V3 OUT on or off (IO0)\n"
+           "  epd <pattern>   refresh the screen: white, black, checker, text\n"
+           "  sd              mount, write, read back and delete a test file\n"
+           "  lte             attach, print operator and signal, send one test message\n"
+           "  sleep <s>       deep sleep for s seconds (measure the current at the battery connector)\n"
+           "  wdt             hang on purpose to test the watchdog\n"
+           "  auto            init, meas, ntc, sd, epd, lte with a pass/fail summary\n");
+}
+
+static void runCommand(char* line)
+{
+    // Split into the command and the rest.
+    while (*line == ' ') line++;
+    char* arg = strchr(line, ' ');
+    if (arg != nullptr) {
+        *arg++ = '\0';
+        while (*arg == ' ') arg++;
+    } else {
+        arg = line + strlen(line);
+    }
+    for (char* p = line; *p; p++) *p = static_cast<char>(tolower(static_cast<unsigned char>(*p)));
+    for (char* p = arg; *p; p++) *p = static_cast<char>(tolower(static_cast<unsigned char>(*p)));
+
+    if (*line == '\0') {
+        return;
+    } else if (!strcmp(line, "init")) {
+        cmdInit();
+    } else if (!strcmp(line, "dump")) {
+        bqDump();
+    } else if (!strcmp(line, "meas")) {
+        cmdMeas();
+    } else if (!strcmp(line, "chg") && !strcmp(arg, "on")) {
+        bqChargeOn();
+        printf("chg: IO8 is %s\n", bqCharging() ? "LOW, charging enabled" : "high, charging off");
+    } else if (!strcmp(line, "chg") && !strcmp(arg, "off")) {
+        bqChargeOff("chg off");
+        printf("chg: IO8 is %s\n", bqCharging() ? "LOW, charging enabled" : "high, charging off");
+    } else if (!strcmp(line, "mon")) {
+        cmdMon(arg);
+    } else if (!strcmp(line, "ntc")) {
+        cmdNtc();
+    } else if (!strcmp(line, "ntccal")) {
+        cmdNtcCal(arg);
+    } else if (!strcmp(line, "rail") && (!strcmp(arg, "on") || !strcmp(arg, "off"))) {
+        cmdRail(!strcmp(arg, "on"));
+    } else if (!strcmp(line, "epd")) {
+        cmdEpd(arg);
+    } else if (!strcmp(line, "sd")) {
+        cmdSd();
+    } else if (!strcmp(line, "lte")) {
+        cmdLte();
+    } else if (!strcmp(line, "sleep")) {
+        cmdSleep(arg);
+    } else if (!strcmp(line, "wdt")) {
+        cmdWdt();
+    } else if (!strcmp(line, "auto")) {
+        cmdAuto();
+    } else if (!strcmp(line, "help") || !strcmp(line, "?")) {
+        cmdHelp();
+    } else {
+        printf("Unknown command \"%s\". Type help.\n", line);
+    }
+}
+
+// ---- Start-up -----------------------------------------------------------------------------------
+
+static const char* resetName()
+{
     switch (esp_reset_reason()) {
         case ESP_RST_POWERON:   return "power on";
         case ESP_RST_SW:        return "restart by firmware";
-        case ESP_RST_PANIC:     return "CRASH";
-        case ESP_RST_INT_WDT:   return "WATCHDOG (interrupt)";
-        case ESP_RST_TASK_WDT:  return "WATCHDOG (task)";
-        case ESP_RST_WDT:       return "WATCHDOG";
-        case ESP_RST_DEEPSLEEP: return "wake from sleep";
-        case ESP_RST_BROWNOUT:  return "BROWNOUT (supply voltage dropped)";
+        case ESP_RST_PANIC:     return "crash";
+        case ESP_RST_INT_WDT:   return "interrupt watchdog";
+        case ESP_RST_TASK_WDT:  return "task watchdog";
+        case ESP_RST_WDT:       return "RTC watchdog";
+        case ESP_RST_DEEPSLEEP: return "wake from deep sleep";
+        case ESP_RST_BROWNOUT:  return "brownout";
         case ESP_RST_EXT:       return "reset pin";
         case ESP_RST_USB:       return "reset over USB";
         case ESP_RST_JTAG:      return "reset over JTAG";
@@ -223,395 +750,77 @@ static const char* resetName(){
     }
 }
 
-static int64_t nowMs(){
-    timeval tv;
-    gettimeofday(&tv, nullptr);
-    return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
-}
-
-void getTimeStamp(std::string& timeStamp, tm* timeinfo){
-    char buffer[100];
-    strftime(buffer, sizeof(buffer), "%c", timeinfo);
-    timeStamp = buffer;
-}
-
-static void logTimeStamp(){
-    time_t now = time(nullptr);
-    struct tm timeinfo;
-    localtime_r(&now, &timeinfo);
-    getTimeStamp(timeStamp, &timeinfo);
-    ESP_LOGI("MAIN", "Time Stamp: %s", timeStamp.c_str());
-}
-
-// ---- Switching off ------------------------------------------------------------------------
-
-// Finishes any drawing, switches the display, SD card and modem radio off and
-// sleeps. The picture stays on the e-paper. Does not return: the firmware
-// starts again from app_main() when the time is up.
-[[noreturn]] static void sleepFor(int minutes){
-    if (minutes < 1) {
-        minutes = 1;
-    }
-    logModemEvents();
-    logEvent("switching off for %d min", minutes);
-    if (sdMounted) {
-        SDClose();
-        sdMounted = false;
-    }
-    displayPowerOff();      // waits for drawing to finish first
-
-    // Hold both power switches off for the whole sleep (also when the display
-    // was never started on this boot). Released again at the top of app_main().
-    gpio_set_direction(PIN_PCB_ENABLE, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_PCB_ENABLE, 0);
-    gpio_set_direction(PIN_3V3_ENABLE, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_3V3_ENABLE, 1);
-    gpio_hold_en(PIN_PCB_ENABLE);
-    gpio_hold_en(PIN_3V3_ENABLE);
-
-    modemDeepSleep(static_cast<uint32_t>(minutes) * 60);
-}
-
-// Something is wrong that only a restart may fix. Shows `message` (nullptr =
-// leave the display alone) with the time until the next try, then sleeps
-// before restarting: 1, 5, 15, 30, then 60 minutes for failures in a row.
-[[noreturn]] static void failSleep(const char* message){
-    if (persist.failCount < 250) {
-        persist.failCount++;
-    }
-    int step = std::min<int>(persist.failCount, BACKOFF_STEPS) - 1;
-    int minutes = BACKOFF_MIN[step];
-
-    char text[80];
-    snprintf(text, sizeof(text), "%s RETRY IN %d MIN", message ? message : "DISPLAY FAULT", minutes);
-    logModemEvents();
-    logEvent("FAILURE %d in a row: %s", static_cast<int>(persist.failCount), text);
-    if (message) {
-        displayMessage(text);
-    }
-    sleepFor(minutes);
-}
-
-static void rebootIfDisplayStuck()
+// Runs beside the console so charging is supervised even during a long
+// command: it turns charging off if the charger has reset to its 4.2 V
+// default or the board leaves the 10..45 C window.
+static void guardTask(void*)
 {
-    if (!displayIsHealthy()) {
-        logEvent("display: panel stuck (an update or its start-up ran far too long)");
-        failSleep(nullptr);
-    }
-}
-
-// ---- Battery ------------------------------------------------------------------------------------
-
-[[noreturn]] static void lowBatterySleep(float volts){
-    persist.lowBatt = 1;
-    bool drawn = false;
-    if (!persist.lowBattShown) {
-        // Drawn once, then left on the e-paper; later wake-ups only measure.
-        if (displayInit()) {
-            displayStarted = true;
-            displayWaitIdle(35000);     // panel start-up, which also switches the SD card's supply on
-            mountSd(true);
-            updateTemperature();
-            // Refused when it is too cold to draw; tried again at the next wake-up.
-            if (displayLowBattery() && displayWaitIdle(120000) && displayIsHealthy()) {
-                persist.lowBattShown = 1;
-                drawn = true;
-            }
-        }
-    }
-    mountSd(displayStarted);    // no-op if already mounted
-    logEvent("LOW BATTERY %.2f V: everything off, next check in %d min, starts again at %.2f V%s",
-             volts, LOW_BATT_SLEEP_MIN, BATT_OK_V,
-             drawn ? " (low battery screen drawn)" : (persist.lowBattShown ? "" : " (screen NOT drawn)"));
-    sleepFor(LOW_BATT_SLEEP_MIN);
-}
-
-// Call after every charger reading. atBoot = nothing is switched on yet, so
-// one reading is enough; while running the modem's bursts pull the voltage
-// down for a moment, so two readings in a row are needed.
-static void batteryCheck(bool atBoot){
-    float volts, amps;
-    if (!powerBattery(volts, amps)) {
-        return;     // no reading: nothing to decide on
-    }
-    if (persist.lowBatt) {
-        if (volts >= BATT_OK_V) {
-            ESP_LOGI("BATTERY", "battery back at %.2f V: starting again", volts);
-            battRecovered = true;       // logged with the start-up line, once the SD card is mounted
-            persist.lowBatt = 0;
-            persist.lowBattShown = 0;
-            return;
-        }
-        lowBatterySleep(volts);
-    }
-    if (volts < BATT_LOW_V && amps < CHARGING_A) {
-        lowBattReads++;
-        if (atBoot || lowBattReads >= LOW_CONFIRM_READS) {
-            lowBatterySleep(volts);
-        }
-    } else {
-        lowBattReads = 0;
-    }
-}
-
-// ---- Display ------------------------------------------------------------------------------------
-
-// Draws what the sign should show right now. Resending the same screen costs
-// nothing: the display only redraws when something changed.
-static void updateDisplay(){
-    time_t now = time(nullptr);
-    shownMinute = now / 60;
-    if (fetchFailures >= FETCH_FAILS_FOR_MESSAGE) {
-        // Old bus times are worse than none.
-        if (!displayMessage("BUS TIMES UNAVAILABLE")) {
-            ESP_LOGW("display", "message refused");
-        }
-    } else if (haveData) {
-        DisplayBoard board;
-        if (boardFromBuses(array, board, now)) {
-            displayBoard(board);
-        }
-    }
-    // else: nothing fetched yet, "CONNECTING" stays up
-    rebootIfDisplayStuck();
-}
-
-static void lightSleep(int64_t ms){
-    ESP_LOGI("SLEEP", "sleep time: %lld ms", static_cast<long long>(ms));
-    //modemLightSleep(next, true);                              // Set modem to light sleep (might need modem for time)
-    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(ms) * 1000ULL));
-    esp_err_t err = esp_light_sleep_start();                    // Start light sleep and wake after timer ends
-    if (err != ESP_OK) {
-        // Not fatal: waitForNextMinute() still waits for the modem clock.
-        ESP_LOGW("SLEEP", "light sleep refused: %s", esp_err_to_name(err));
-    }
-}
-
-// Blocks until the minute after the one on the display has started, as told
-// by the modem's network clock. Returns as soon as possible after the minute
-// boundary, and never before it, so the caller can redraw the time.
-static void waitForNextMinute(){
-    const int64_t target = static_cast<int64_t>(shownMinute + 1) * 60;   // Unix seconds
-
-    // Light sleep would freeze the panel mid-update, so only sleep once it is idle.
-    int64_t untilWake = target * 1000 - WAKE_EARLY_MS - nowMs();
-    bool idle = displayWaitIdle(untilWake > 0 ? static_cast<uint32_t>(untilWake) : 0);
-    if (!idle) {
-        rebootIfDisplayStuck();
-    }
-    untilWake = target * 1000 - WAKE_EARLY_MS - nowMs();
-    if (idle && untilWake >= MIN_SLEEP_MS) {
-        lightSleep(untilWake);
-    }
-
+    esp_task_wdt_add(nullptr);
     while (true) {
-        int64_t untilTick = target * 1000 - nowMs();
-        if (untilTick > WAKE_EARLY_MS) {
-            vTaskDelay(pdMS_TO_TICKS(untilTick - WAKE_EARLY_MS));
-        }
-        ClockSync result = syncTimeAt(target, WAKE_EARLY_MS + TICK_TIMEOUT_MS);
-        if (result == ClockSync::Reached) {
-            if (clockFallbacks > 0) {
-                logEvent("clock: modem clock answering again after %d min on the ESP clock", clockFallbacks);
-                clockFallbacks = 0;
-            }
-            return;
-        }
-        if (result == ClockSync::NoAnswer && nowMs() >= target * 1000) {
-            // Modem not answering: fall back to the ESP clock, last set from the modem.
-            ESP_LOGW("CLOCK", "modem clock unavailable, using the ESP clock for this minute");
-            if (clockFallbacks++ % 60 == 0) {       // first time, then once an hour
-                logEvent("clock: modem clock not answering, using the ESP clock");
-            }
-            return;
-        }
-        // Behind: the ESP clock was ahead and has been pulled back; wait again.
+        esp_task_wdt_reset();
+        bqGuard();
+        vTaskDelay(pdMS_TO_TICKS(GUARD_PERIOD_MS));
     }
-}
-
-static void logBuses(){
-    for (int i = 0; i < array.size(); i++){
-        ESP_LOGI("RESULT", "Route: %s, ETA: %d Min", array.getRoute(i).c_str(), array.getETA(i));
-    }
-}
-
-// ---- Fetching -------------------------------------------------------------------------------------
-
-static bool inService(const tm& t){
-    return t.tm_wday != 0 && t.tm_hour >= SERVICE_START_HOUR && t.tm_hour <= SERVICE_LAST_HOUR;
-}
-
-// Minutes from `t` to the next start of service (Monday to Saturday).
-static int minutesUntilService(const tm& t){
-    int minutes;
-    int day = t.tm_wday;
-    if (t.tm_hour < SERVICE_START_HOUR) {
-        minutes = (SERVICE_START_HOUR - t.tm_hour) * 60 - t.tm_min;             // later today
-    } else {
-        minutes = (24 + SERVICE_START_HOUR - t.tm_hour) * 60 - t.tm_min;        // tomorrow
-        day = (day + 1) % 7;
-    }
-    if (day == 0) {
-        minutes += 24 * 60;     // no service on Sunday: Monday instead
-    }
-    return minutes < 1 ? 1 : minutes;
-}
-
-// Minutes until the next fetch, from the time of day and the nearest bus.
-static int nextFetchMinutes(const tm& t){
-    if (!inService(t)) {
-        return minutesUntilService(t);      // fetch again exactly when service starts
-    }
-    if (array.size() == 0) {
-        ESP_LOGI("RESULT", "NO ARRIVING BUS DETECTED");
-        return NO_BUS_FETCH_MIN;
-    }
-    int eta = array.getETA(0);
-    if (eta >= 15) return 10;
-    if (eta >= 10) return 3;
-    if (eta >= 5)  return 2;
-    return 1;
-}
-
-static void fetchData(){
-    bool ok = getData(array);
-
-    time_t now = time(nullptr);
-    struct tm timeinfo;
-    localtime_r(&now, &timeinfo);
-    getTimeStamp(timeStamp, &timeinfo);
-    logModemEvents();
-
-    if (ok) {
-        array.sort();
-        logBuses();
-        if (fetchFailures > 0) {
-            logEvent("fetch working again after %d failed", fetchFailures);
-        }
-        haveData = true;
-        fetchFailures = 0;
-        persist.failCount = 0;      // working again: the next failure starts with the shortest wait
-        dataCounter = nextFetchMinutes(timeinfo);
-        if (sdMounted) {
-            fileWrite(timeStamp);
-            fileWrite(array);
-            fileWrite(receiveDataUsage());
-        }
-    } else {
-        // The buses already known are kept and go on counting down. Try again
-        // next minute; after FETCH_FAILS_FOR_MESSAGE the board gives way to a message.
-        fetchFailures++;
-        dataCounter = 1;
-        logEvent("fetch FAILED (%d in a row)%s", fetchFailures,
-                 fetchFailures == FETCH_FAILS_FOR_MESSAGE ? ": board replaced by BUS TIMES UNAVAILABLE" : "");
-        if (fetchFailures >= FETCH_FAILS_FOR_RESTART) {
-            failSleep("BUS TIMES UNAVAILABLE");
-        }
-    }
-    updateDisplay();        // Display Update on Data Received
-    counter = 0;
 }
 
 extern "C" void app_main(void)
 {
-    // Pins held through a deep sleep stay frozen until released.
-    gpio_hold_dis(PIN_PCB_ENABLE);
-    gpio_hold_dis(PIN_3V3_ENABLE);
+    // Rule 1: after any reset everything is off and charging is disabled
+    // before anything else happens.
+    pinsSafe();
+    watchdogsStart();
 
-    if (persist.magic != PERSIST_MAGIC) {       // first start after power-on
-        persist = {};
-        persist.magic = PERSIST_MAGIC;
+    initArduino();          // the screen library, the ADC and the SD card use the Arduino core
+    esp_log_level_set("gpio", ESP_LOG_WARN);
+
+    esp_err_t nvs = nvs_flash_init();
+    if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
     }
+    ntcOffsetLoad();
+    feedDogs();
 
-    // Local time zone before anything reads local time (US daylight saving rules).
-    setenv("TZ", "CST6CDT,M3.2.0,M11.1.0", 1);
-    tzset();
+    printf("\n\nWalter-Link rev 3 bring-up, firmware %s (build %s)\n", FW_VERSION,
+           esp_app_get_description()->version);
+    printf("Started by: %s\n", resetName());
+    printf("Rev 3 boards only. Charging stays off until the charger settings have read back.\n\n");
 
-    initArduino();      // Arduino core is needed by the display library and the charger code
+    cmdInit();
+    xTaskCreatePinnedToCore(guardTask, "guard", 4096, nullptr, 3, nullptr, 0);
 
-    // Charger first: safe settings, the temperature, and the battery voltage
-    // while nothing else is switched on. A low battery goes back to sleep here,
-    // before the display and the modem use any of it.
-    powerSetup();
-    batteryCheck(true);
+    printf("\nType help for the commands.\n> ");
+    fflush(stdout);
 
-    //Display Initialization
-    displayStarted = displayInit();
-
-    // SD card as early as possible, so start-up problems are logged too. It
-    // shares the 3V3 output with the display, which switches it on while the
-    // panel starts; wait for that (the card is mounted even if the panel hangs).
-    displayWaitIdle(35000);
-    mountSd(true);
-    {
-        float volts = 0, amps = 0;
-        bool battery = powerBattery(volts, amps);
-        char batteryText[64] = "battery not read";
-        if (battery) {
-            snprintf(batteryText, sizeof(batteryText), "battery %.2f V %+.2f A", volts, amps);
+    char line[96];
+    size_t len = 0;
+    while (true) {
+        feedDogs();
+        int c = readChar();
+        if (c < 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
-        logEvent("START: %s, failures in a row %d, %s%s", resetName(),
-                 static_cast<int>(persist.failCount), batteryText,
-                 battRecovered ? ", back from low battery sleep" : "");
-    }
-    if (sdMounted) {
-        powerSetLogSink(sdLogSink);     // from here on the power log also goes to the SD card
-    }
-    rebootIfDisplayStuck();
-
-    updateTemperature();    // before the first draw: nothing is drawn without a temperature
-
-    // Without the charger there is no battery voltage and no charge limits, so
-    // the sign does not run: it says so (if it is warm enough to draw) and
-    // tries again later.
-    if (!powerChargerFound()) {
-        failSleep("BATTERY CHARGER NOT ANSWERING");
-    }
-
-    displayMessage("CONNECTING");
-
-    //Modem Code (also sets the clock from network time; no board is drawn before this)
-    if(!modemSetup()) {
-        failSleep("NO CONNECTION");
-    }
-
-    logModemEvents();
-    logEvent("connected, clock set");
-
-    fetchData();
-
-    //Running Logic: one pass per minute, starting right after the minute changes
-    while(true) {
-        const time_t before = shownMinute;
-        waitForNextMinute();
-
-        // Normally one minute; more if a fetch or a slow redraw ran past a minute.
-        long elapsed = static_cast<long>(time(nullptr) / 60 - before);
-        elapsed = std::clamp(elapsed, 1L, 120L);
-        counter += static_cast<int>(elapsed);
-
-        // Redraw at once so the time is never left on the old minute, even on
-        // minutes that fetch (the fetch takes several seconds).
-        for (long i = 0; i < elapsed; i++) {
-            array.update();
+        if (c == '\r' || c == '\n') {
+            if (len == 0) {
+                continue;       // second half of CR LF, or an empty line
+            }
+            printf("\n");
+            line[len] = '\0';
+            len = 0;
+            runCommand(line);
+            printf("> ");
+            fflush(stdout);
+        } else if (c == 0x08 || c == 0x7F) {
+            if (len > 0) {
+                len--;
+                printf("\b \b");
+                fflush(stdout);
+            }
+        } else if (c >= 0x20 && c < 0x7F && len < sizeof(line) - 1) {
+            line[len++] = static_cast<char>(c);
+            putchar(c);
+            fflush(stdout);
         }
-        logBuses();
-        updateDisplay();
-
-        // Charger checks and log, after the minute's redraw so they never delay it.
-        powerLog();
-        updateTemperature();
-        batteryCheck(false);
-        logModemEvents();
-        if (!powerChargerFound()) {     // lost while running (several minutes of failed reads)
-            failSleep("BATTERY CHARGER NOT ANSWERING");
-        }
-
-        if (counter >= dataCounter){
-            fetchData();
-        }
-
-        ESP_LOGI("MAIN", "Counter: %d, Data Counter: %d", counter, dataCounter);
-        logTimeStamp();
     }
 }

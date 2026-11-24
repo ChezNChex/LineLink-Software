@@ -21,6 +21,12 @@ static volatile bool http_request_failed = false;
 static volatile int http_status = 0;
 static bool modemBegun = false;
 
+// Called about once a second (or more often) inside every long wait, so the
+// caller can feed its watchdogs.
+static void (*idleHook)() = nullptr;
+static inline void idle() { if (idleHook) idleHook(); }
+void modemSetIdleHook(void (*hook)()) { idleHook = hook; }
+
 WalterModem modem;
 WalterModemRsp rsp = {};
 static char in_buf[MAX_BUFFER_SIZE];
@@ -78,6 +84,7 @@ bool waitForNetwork(int timeout_sec = 300)
   int time = 0;
   while(!lteConnected()) {
     printf(".");
+    idle();
     vTaskDelay(pdMS_TO_TICKS(1000));
     time++;
     if(time > timeout_sec)
@@ -388,6 +395,7 @@ bool syncTime()
 {
     int64_t epoch = -1;
     for (int i = 0; i < CLOCK_BOOT_TIMEOUT_S; i++) {
+        idle();
         epoch = readModemClock();
         if (epoch >= 0) {
             break;
@@ -412,7 +420,7 @@ bool modemSetup(){
     if (eventLock == nullptr) {
         eventLock = xSemaphoreCreateMutex();
     }
-    if (modem.begin(UART_NUM_1)) {
+    if (modemBegun || modem.begin(UART_NUM_1)) {
         modemBegun = true;
         ESP_LOGI(RESULT, "Modem initiated.");
     } else {
@@ -480,6 +488,9 @@ bool getData(busArray& array) {
             noteEvent("fetch: no answer within %d s", RESPONSE_TIMEOUT_MS / 1000);
             return false;
         }
+        if (waited % 1000 == 0) {
+            idle();
+        }
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     }
     if (!http_response_received) {
@@ -515,9 +526,30 @@ void modemLightSleep(int sec, bool sleep){
   modem.sleep(sec, sleep);
 }
 
+bool modemSignal(char* text, size_t size){
+  static WalterModemRsp info;
+  info = {};
+  if (!modemBegun || !modem.getCellInformation(WALTER_MODEM_SQNMONI_REPORTS_SERVING_CELL, &info)) {
+    return false;
+  }
+  const WalterModemCellInformation& cell = info.data.cellInformation;
+  snprintf(text, size, "operator \"%s\" (%u-%02u), RSRP %.1f dBm, RSRQ %.1f dB", cell.netName,
+           (unsigned) cell.cc, (unsigned) cell.nc, (double) cell.rsrp, (double) cell.rsrq);
+  return true;
+}
+
+bool modemRadioOff(){
+  return modemBegun && modem.setOpState(WALTER_MODEM_OPSTATE_MINIMUM);
+}
+
 void modemDeepSleep(uint32_t seconds){
   if (seconds == 0) {
     seconds = 1;
+  }
+  // The modem powers up on its own, so it has to be started once before it can
+  // be told to go to its lowest power state.
+  if (!modemBegun && modem.begin(UART_NUM_1)) {
+    modemBegun = true;
   }
   if (modemBegun) {
     // Radio off first, or the modem keeps searching and draining the battery

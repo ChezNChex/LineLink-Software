@@ -18,3 +18,15 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 # Required by arduino-esp32 (the build stops without it)
 CONFIG_FREERTOS_HZ=1000
+
+# ---- Rev 3 bring-up firmware ----
+# The console is the module's USB-C port, in both directions (there is no UART header).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Task watchdog: resets the module if the console task or the charger guard
+# task hangs for 30 s. Idle tasks are not watched: the screen library waits in
+# a busy loop. The RTC watchdog (60 s) is started in main.cpp as the back-up.
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
