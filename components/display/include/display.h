@@ -26,6 +26,7 @@ struct DisplayRow {
     char route[5];   // 1-4 chars, A-Z 0-9           e.g. "2022", "202A"
     char eta[7];     // 1-6 chars, A-Z 0-9 space +   e.g. "7 MIN", "12 MIN", "NOW"
     bool flash;      // true only when this bus's ETA changed since the last board
+    bool gpsLost;    // true = GPS-lost icon at the top right of the route
 };
 
 struct DisplayBoard {
