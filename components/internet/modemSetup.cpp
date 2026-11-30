@@ -3,6 +3,7 @@
 #include <cstring>
 #include <vector>
 #include <ctime>
+#include <cctype>
 #include <sys/time.h>
 #include "esp_timer.h"
 
@@ -266,6 +267,7 @@ void parseData(std::string data, busArray& array) {
     // Find all Route cells
     pos = data.find("<div class=\"route-abbr", pos);
     if (pos == -1) break;
+    size_t rowStart = pos;
 
     // Extract the route
     start = data.find(">", pos) + 8;
@@ -275,6 +277,27 @@ void parseData(std::string data, busArray& array) {
     // Find all EDT cells
     pos = data.find("<div class=\"edt-cell", pos);
     if (pos == -1) break;
+
+    // GPS-lost icon: the row's bus cell shows a bus number only when the time
+    // is live (GPS-tracked). An empty cell means the time is from the
+    // timetable. Only the visible text counts: the cell's link holds digits
+    // (a vehicle ID) even when it is empty. If the cell can't be found, no icon.
+    bool timetableOnly = false;
+    size_t busCell = data.find("<div class=\"bus-cell", rowStart);
+    if (busCell != std::string::npos && busCell < pos) {
+      size_t cellOpen = data.find(">", busCell);
+      size_t cellClose = data.find("</div>", busCell);
+      if (cellOpen != std::string::npos && cellClose != std::string::npos && cellClose < pos) {
+        timetableOnly = true;
+        bool inTag = false;
+        for (size_t i = cellOpen + 1; i < cellClose; i++) {
+          char c = data[i];
+          if (c == '<') inTag = true;
+          else if (c == '>') inTag = false;
+          else if (!inTag && isdigit((unsigned char)c)) { timetableOnly = false; break; }
+        }
+      }
+    }
 
     // Extract the time
     start = data.find(">", pos) + 3;
@@ -293,9 +316,10 @@ void parseData(std::string data, busArray& array) {
     if (ptr == -1) break;
     hours += stoi(eta.substr(0, ptr));
     minutes = stoi(eta.substr(ptr + 1, 2)) + (hours * 60);
-    ESP_LOGI(PROCESS, "Route: %s, ETA: %d Minutes Away", route.c_str(), (minutes - current));
+    ESP_LOGI(PROCESS, "Route: %s, ETA: %d Minutes Away%s", route.c_str(), (minutes - current),
+             timetableOnly ? " (timetable, no GPS)" : "");
     if ((minutes - current) >= 0){
-      array.setEntry(route, (minutes - current));
+      array.setEntry(route, (minutes - current), timetableOnly);
     }
     pos = end;
     count++;
