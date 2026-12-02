@@ -91,8 +91,9 @@ bool boardFromBuses(busArray& buses, DisplayBoard& out, time_t now)
 
     // Minute-change flash: the bottom bar briefly inverted when the minute has
     // changed since the previous board, so people see the sign is live. Not on
-    // the first board after start-up, nor on a second board in the same minute.
-    b.flash = s_havePrev && now / 60 != s_prevMinute;
+    // the first board after start-up, nor on a second board in the same minute,
+    // nor when no bus is on the board.
+    b.flash = s_havePrev && now / 60 != s_prevMinute && count > 0;
     s_prevMinute = now / 60;
     s_havePrev = true;
 
