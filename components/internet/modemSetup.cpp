@@ -509,6 +509,11 @@ void getData(busArray& array) {
                   ESP_LOGE(TAG, "HTTP POST failed");
     }
     vTaskDelay(pdMS_TO_TICKS(10000));
+    // A slow connection: give the page up to 20 s more before calling it missing,
+    // so a late page is not mistaken for a failed fetch.
+    for (int waited = 0; waited < 20000 && !http_response_received && !http_request_failed; waited += 100) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
     // No fresh page (the request failed or nothing arrived): the old page is read
     // again, but its times are no longer live, so they are all marked timetable-only.
     bool fresh = http_response_received && !http_request_failed;
