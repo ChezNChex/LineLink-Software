@@ -46,15 +46,13 @@ void busArray::sort(){
     std::sort(Array.begin(), Array.end(), [](const busEntry& a, const busEntry& b) {return a.eta < b.eta;});
 }
 
+// One minute has passed: every ETA counts down by one, and buses whose time has
+// passed are removed (any number of them, including the last one on the list).
 void busArray::update(){
-    for (std::vector<busEntry>::iterator it = Array.begin(); it != Array.end(); it++){
-        it->eta -= 1;
-        if (it->eta <= -1){
-            std::vector<busEntry> newArray (Array.begin() + 1, Array.end());
-            Array.clear();
-            Array.assign(newArray.begin(), newArray.end());
-            it = Array.begin();
-            it->eta -= 1;
-        }
+    for (busEntry& entry : Array){
+        entry.eta -= 1;
     }
+    Array.erase(std::remove_if(Array.begin(), Array.end(),
+                               [](const busEntry& entry) { return entry.eta < 0; }),
+                Array.end());
 }
