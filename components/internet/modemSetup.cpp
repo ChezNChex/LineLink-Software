@@ -238,7 +238,46 @@ bool httpPost(const char* path, const uint8_t* body, size_t bodyLen,
   return true;
 }
 
-void parseData(std::string data, busArray& array) {
+// The visible text of the page element that starts at `tagStart` (a '<'): what
+// lies between its '>' and the next '<', with surrounding white space removed.
+// Empty if the page is cut short. Does not depend on the page's line endings.
+static std::string elementText(const std::string& data, size_t tagStart) {
+  size_t open = data.find('>', tagStart);
+  if (open == std::string::npos) return "";
+  size_t close = data.find('<', open + 1);
+  if (close == std::string::npos) return "";
+  size_t a = open + 1;
+  size_t b = close;
+  while (a < b && isspace((unsigned char)data[a])) a++;
+  while (b > a && isspace((unsigned char)data[b - 1])) b--;
+  return data.substr(a, b - a);
+}
+
+// Minutes since midnight for a clock time like "5:25 PM" or "12:05 AM", or -1
+// if the text is not a valid time. 12 AM is hour 0 and 12 PM is hour 12.
+static int clockMinutes(const std::string& t) {
+  size_t colon = t.find(':');
+  if (colon == std::string::npos || colon == 0 || colon > 2) return -1;
+  int hour = 0;
+  for (size_t i = 0; i < colon; i++) {
+    if (!isdigit((unsigned char)t[i])) return -1;
+    hour = hour * 10 + (t[i] - '0');
+  }
+  if (t.size() < colon + 6) return -1;                      // "mm xM" after the colon
+  if (!isdigit((unsigned char)t[colon + 1]) || !isdigit((unsigned char)t[colon + 2])) return -1;
+  int minute = (t[colon + 1] - '0') * 10 + (t[colon + 2] - '0');
+  char half = t[t.size() - 2];
+  if (t[t.size() - 1] != 'M' || (half != 'A' && half != 'P')) return -1;
+  if (hour < 1 || hour > 12 || minute > 59) return -1;
+  hour %= 12;                                               // 12 AM -> 0, 12 PM -> 12 (below)
+  if (half == 'P') hour += 12;
+  return hour * 60 + minute;
+}
+
+// stale = the page is not from a fresh download (the fetch failed and this is
+// the previous page again): its times are no longer live, so every bus is
+// marked timetable-only (GPS-lost icon).
+void parseData(std::string data, busArray& array, bool stale) {
   
   setenv("TZ", "CST6CDT", 1);
   tzset();
@@ -254,10 +293,7 @@ void parseData(std::string data, busArray& array) {
   std::string min = currMin;
   int current = (stoi(hou) * 60) + stoi(min);
 
-  int count = 0;
   size_t pos = 0;
-  size_t start = -1;
-  size_t end = -1;
 
   std::string route;
   std::string eta;
@@ -270,9 +306,7 @@ void parseData(std::string data, busArray& array) {
     size_t rowStart = pos;
 
     // Extract the route
-    start = data.find(">", pos) + 8;
-    end = data.find("<", start) - 6;
-    route = data.substr(start, end - start);
+    route = elementText(data, pos);
 
     // Find all EDT cells
     pos = data.find("<div class=\"edt-cell", pos);
@@ -282,7 +316,7 @@ void parseData(std::string data, busArray& array) {
     // is live (GPS-tracked). An empty cell means the time is from the
     // timetable. Only the visible text counts: the cell's link holds digits
     // (a vehicle ID) even when it is empty. If the cell can't be found, no icon.
-    bool timetableOnly = false;
+    bool timetableOnly = stale;
     size_t busCell = data.find("<div class=\"bus-cell", rowStart);
     if (busCell != std::string::npos && busCell < pos) {
       size_t cellOpen = data.find(">", busCell);
@@ -290,39 +324,32 @@ void parseData(std::string data, busArray& array) {
       if (cellOpen != std::string::npos && cellClose != std::string::npos && cellClose < pos) {
         timetableOnly = true;
         bool inTag = false;
+        bool busNumber = false;
         for (size_t i = cellOpen + 1; i < cellClose; i++) {
           char c = data[i];
           if (c == '<') inTag = true;
           else if (c == '>') inTag = false;
-          else if (!inTag && isdigit((unsigned char)c)) { timetableOnly = false; break; }
+          else if (!inTag && isdigit((unsigned char)c)) { busNumber = true; break; }
         }
+        timetableOnly = stale || !busNumber;
       }
     }
 
-    // Extract the time
-    start = data.find(">", pos) + 3;
-    end = data.find("M", start) + 1;
-    if (end == -1 || end - start >= 12) break;
-    eta = data.substr(start, end - start);
- 
-    
-    int hours = 0;
-    int minutes = 0;
-    std::string M = eta.substr(eta.size() - 2, 1);
-    if (M == "P") {
-    hours += 12;
+    // Extract the time. A row whose route or time can't be read is skipped (and
+    // logged), never guessed at, and never allowed to crash the sign.
+    eta = elementText(data, pos);
+    int minutes = clockMinutes(eta);
+    pos += 1;                                  // continue the search after this row's time cell
+    if (route.empty() || minutes < 0) {
+      ESP_LOGW(PROCESS, "Skipped a row that could not be read (route \"%.8s\", time \"%.12s\")",
+               route.c_str(), eta.c_str());
+      continue;
     }
-    size_t ptr = eta.find(":");
-    if (ptr == -1) break;
-    hours += stoi(eta.substr(0, ptr));
-    minutes = stoi(eta.substr(ptr + 1, 2)) + (hours * 60);
     ESP_LOGI(PROCESS, "Route: %s, ETA: %d Minutes Away%s", route.c_str(), (minutes - current),
              timetableOnly ? " (timetable, no GPS)" : "");
     if ((minutes - current) >= 0){
       array.setEntry(route, (minutes - current), timetableOnly);
     }
-    pos = end;
-    count++;
   }
 }
 
@@ -475,13 +502,21 @@ void getData(busArray& array) {
     //  ESP_LOGE(TAG, "HTTP GET failed");
     //}
     const char jsonBody[] = "{\"stop\":{\"StopId\":411}}";
+    http_response_received = false;
+    http_request_failed = false;
     if(!httpPost(HTTP_POST_ENDPOINT, (const uint8_t*) jsonBody, strlen(jsonBody),
                  "application/json")) {
                   ESP_LOGE(TAG, "HTTP POST failed");
     }
     vTaskDelay(pdMS_TO_TICKS(10000));
+    // No fresh page (the request failed or nothing arrived): the old page is read
+    // again, but its times are no longer live, so they are all marked timetable-only.
+    bool fresh = http_response_received && !http_request_failed;
+    if (!fresh) {
+      ESP_LOGW(TAG, "No fresh bus data: showing the previous page as timetable times");
+    }
     std::string data ((char*)in_buf);
-    parseData(data, array);
+    parseData(data, array, !fresh);
 }
 
 int receiveDataUsage(){
