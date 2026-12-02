@@ -201,14 +201,10 @@ static void fetchData(){
                             // Temporary Solution for run time outside of bus transit operation
         dataCounter = 360;   // 6 Hours
         //esp_deep_sleep(21600000000);  // Deep Sleep for 6 hours
-    } else if (array.getETA(0) >= 15) {
-        dataCounter = 10;     // 10 Minutes
-    } else if (array.getETA(0) >= 10) {
-        dataCounter = 3;     // 3 Minutes
-    } else if (array.getETA(0) >= 5) {
-        dataCounter = 2;     // 2 Minutes
+    } else if (array.getETA(0) >= 11) {
+        dataCounter = 2;     // Next bus 11+ minutes away: every 2 minutes
     } else if (array.getETA(0) >= 0) {
-        dataCounter = 1;      // 1 Minute
+        dataCounter = 1;     // Next bus within 10 minutes: every minute
     } else {
         ESP_LOGI("RESULT", "NO ARRIVING BUS DETECTED");
         dataCounter = 1;    // No bus detected
