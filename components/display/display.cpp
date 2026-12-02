@@ -67,32 +67,37 @@ static const uint8_t ORIENTATION = 2;
 static const uint16_t W = 960;
 static const uint16_t H = 768;
 static const uint16_t MARGIN = 20;                  // left/right edge to text
-// Two sizes (see tools/gen_busfont.py): FONT_TEXT, capitals at the ADA minimum
-// of 5/8 in, for all text; FONT_BIG, larger, for the route and the ETA number.
-// The spacing below is sized around their capital heights.
+// All text uses FONT_TEXT, capitals at the ADA minimum of 5/8 in (see
+// tools/gen_busfont.py), so 5 rows fit. The spacing below is sized around it.
 static const uint16_t CAP = FONT_TEXT_CAP;          // capital height, px (66)
-static const uint16_t BIG_CAP = FONT_BIG_CAP;       // capital height of the route and ETA number, px (90)
 static const uint16_t BAR_PAD = 24;                 // space above and below the text in a bar
 static const uint16_t BAR_H = CAP + 2 * BAR_PAD;    // top and bottom black bars (114)
-static const uint16_t ROW_H = (H - 2 * BAR_H) / DISPLAY_ROWS;   // 135
-static const uint16_t DASH_W = BIG_CAP * 12 / 5;    // placeholder dash (216)
-static const uint16_t DASH_H = BIG_CAP / 6;         // (15)
-static const uint16_t FLASH_PAD = CAP / 4;          // black box around an ETA when it flashes (16)
+static const uint16_t MORE_STRIP_H = 20;            // strip below the rows for the closing lines
+static const uint16_t ROW_H = (H - 2 * BAR_H - MORE_STRIP_H) / DISPLAY_ROWS;   // 104
+static const uint16_t DASH_W = CAP * 12 / 5;        // placeholder dash (158)
+static const uint16_t DASH_H = CAP / 6;             // (11)
 static const uint16_t MSG_W = W - 2 * MARGIN;       // message line width
 static const uint16_t MSG_LINE_H = CAP * 7 / 5;     // message line spacing, baseline to baseline (92)
 static const uint8_t  MSG_MAX_LINES = (H - 2 * BAR_H - CAP) / MSG_LINE_H + 1;   // lines that fit (6)
-static const uint16_t PILL_VPAD = 14;               // route pill: space above and below the route text
-static const uint16_t PILL_H = BIG_CAP + 2 * PILL_VPAD;   // (118); the ends are half circles of this diameter
+static const uint16_t PILL_VPAD = 12;               // route pill: space above and below the route text
+static const uint16_t PILL_H = CAP + 2 * PILL_VPAD; // (90); the ends are half circles of this diameter
 static const uint16_t PILL_HPAD = PILL_H * 3 / 8;   // space left and right of the route text, so it sits
                                                     // in the straight part, clear of the curved ends (44)
+static const uint16_t PILL_STROKE = 6;              // route pill outline thickness
 static const uint16_t ICON_GAP = 8;                 // space between the pill and the GPS-lost icon
-static const uint16_t ETA_SPACE = CAP / 5;          // space between the ETA number and "MIN"/"HR" (13)
-static_assert(FLASH_PAD * 2 + BIG_CAP < ROW_H, "flash box must fit in a row");
+static const uint16_t ETA_SPACE = CAP / 5;          // width of a space inside an ETA, if one ever has one (13)
 static_assert(PILL_H < ROW_H, "route pill must fit in a row");
+static_assert(ICON_GPS_LOST_H <= PILL_H, "GPS-lost icon must be no taller than the route pill");
 static const size_t   MSG_MAX = 96;                 // longest message text accepted
 
 // Refresh
-static const uint8_t  FLASH_COUNT = 2;              // provisional; see README
+static const uint8_t  CLOSING_LINES = 3;            // closing lines below the rows: the first full width
+static const uint16_t CLOSING_STEP = 60;            // like the dividers, each next one this much shorter
+static const uint16_t MORE_LINE_H = 3;              // in total (half at each end); as thick as the
+static const uint16_t MORE_GAP = 4;                 // dividers, this far apart
+static_assert(CLOSING_LINES * MORE_LINE_H + (CLOSING_LINES - 1) * MORE_GAP <= MORE_STRIP_H,
+              "closing lines must fit in their strip");
+static const uint32_t FLASH_HOLD_MS = 500;          // minute-change flash: the inverted bottom bar stays up this long
 static const uint32_t CLEAN_EVERY_N_FAST = 60;      // TODO: tune after measuring ghosting
 static const uint32_t DEFAULT_VALID_MS = 10UL * 60UL * 1000UL;   // TODO: placeholder expiry
 
@@ -255,7 +260,7 @@ static void drawTextCentre(const BusFont& font, int32_t baseline, const char* te
 // Long dash placeholder, vertically centred on the capitals
 static void drawDash(int32_t x, int32_t baseline, uint16_t colour)
 {
-    int32_t y = baseline - FONT_BIG.cap / 2 - cfg::DASH_H / 2;
+    int32_t y = baseline - FONT_TEXT.cap / 2 - cfg::DASH_H / 2;
     fillRect(x, y, cfg::DASH_W, cfg::DASH_H, colour);
 }
 
@@ -299,27 +304,29 @@ static void drawBitmap(const uint8_t* bits, uint16_t w, uint16_t h, int32_t x, i
     }
 }
 
-// Route in white on a black pill that fits the text (a circle at the least),
-// centred in the row. gpsLost adds the GPS-lost icon at the pill's top right.
-static void drawRoute(int32_t x, int32_t rowTop, const char* route, bool gpsLost)
+// Route in black inside a pill outline that fits the text (a circle at the
+// least), centred in the row. gpsLost adds the GPS-lost icon at the pill's right.
+static void drawRoute(int32_t x, int32_t rowTop, const char* route, bool gpsLost, uint16_t ink, uint16_t paper)
 {
-    int32_t textW = textWidth(FONT_BIG, route);
+    int32_t textW = textWidth(FONT_TEXT, route);
     int32_t w = textW + 2 * cfg::PILL_HPAD;
     if (w < cfg::PILL_H)
     {
         w = cfg::PILL_H;
     }
     int32_t top = rowTop + (cfg::ROW_H - cfg::PILL_H) / 2;
-    fillPill(x, top, w, cfg::PILL_H, myColours.black);
-    drawText(FONT_BIG, x + (w - textW) / 2, top + (cfg::PILL_H + FONT_BIG.cap) / 2, route, myColours.white);
+    // Outline: a black pill with a white pill inside it, PILL_STROKE smaller all round.
+    fillPill(x, top, w, cfg::PILL_H, ink);
+    fillPill(x + cfg::PILL_STROKE, top + cfg::PILL_STROKE, w - 2 * cfg::PILL_STROKE,
+             cfg::PILL_H - 2 * cfg::PILL_STROKE, paper);
+    drawText(FONT_TEXT, x + (w - textW) / 2, top + (cfg::PILL_H + FONT_TEXT.cap) / 2, route, ink);
     if (gpsLost)
     {
-        drawBitmap(ICON_GPS_LOST_bits, ICON_GPS_LOST_W, ICON_GPS_LOST_H, x + w + cfg::ICON_GAP, top, myColours.black);
+        drawBitmap(ICON_GPS_LOST_bits, ICON_GPS_LOST_W, ICON_GPS_LOST_H, x + w + cfg::ICON_GAP, top, ink);
     }
 }
 
-// ETA: the number in FONT_BIG and the unit words ("MIN", "HR") in FONT_TEXT,
-// on one baseline. An ETA with no digits (e.g. "NOW") is all FONT_BIG.
+// ETA: all FONT_TEXT, numbers and "NOW" alike, on the route's baseline.
 static bool hasDigit(const char* text)
 {
     for (; *text != '\0'; text++)
@@ -334,8 +341,9 @@ static bool hasDigit(const char* text)
 
 static const BusFont& etaFont(bool numeric, char c)
 {
-    bool word = isalpha((unsigned char)c) || c == ' ';
-    return (numeric && word) ? FONT_TEXT : FONT_BIG;
+    (void)numeric;
+    (void)c;
+    return FONT_TEXT;
 }
 
 // A space in an ETA is narrower than a normal word space.
@@ -391,37 +399,42 @@ static bool sameScreen(const Screen& a, const Screen& b)
     return memcmp(&a, &b, sizeof(Screen)) == 0;
 }
 
-// inverted[r] = draw that row's ETA white on black (flash effect)
-static void renderBoard(const Screen& s, const bool inverted[DISPLAY_ROWS])
+// flashBar = draw the bottom bar inverted (white, with black date and time):
+// the minute-change flash. Everything else is drawn the same.
+static void renderBoard(const Screen& s, bool flashBar)
 {
+    const uint16_t ink = myColours.black;
+    const uint16_t paper = myColours.white;
     s_panel.clear();
 
     // Bars
     uint16_t barBase = (cfg::BAR_H + FONT_TEXT.cap) / 2;
     fillRect(0, 0, cfg::W, cfg::BAR_H, myColours.black);
     drawText(FONT_TEXT, cfg::MARGIN, barBase, "ROUTE", myColours.white);
-    drawTextRight(FONT_TEXT, cfg::W - cfg::MARGIN, barBase, "ETA", myColours.white);
+    drawTextRight(FONT_TEXT, cfg::W - cfg::MARGIN, barBase, "ETA (MIN)", myColours.white);
 
     uint16_t bottomTop = cfg::H - cfg::BAR_H;
-    fillRect(0, bottomTop, cfg::W, cfg::BAR_H, myColours.black);
+    const uint16_t barColour = flashBar ? myColours.white : myColours.black;
+    const uint16_t barText = flashBar ? myColours.black : myColours.white;
+    fillRect(0, bottomTop, cfg::W, cfg::BAR_H, barColour);
     if (s.date[0] != '\0')
     {
-        drawText(FONT_TEXT, cfg::MARGIN, bottomTop + barBase, s.date, myColours.white);
+        drawText(FONT_TEXT, cfg::MARGIN, bottomTop + barBase, s.date, barText);
     }
     if (s.time[0] != '\0')
     {
-        drawTextRight(FONT_TEXT, cfg::W - cfg::MARGIN, bottomTop + barBase, s.time, myColours.white);
+        drawTextRight(FONT_TEXT, cfg::W - cfg::MARGIN, bottomTop + barBase, s.time, barText);
     }
 
     // Rows
     for (uint8_t r = 0; r < DISPLAY_ROWS; r++)
     {
         int32_t rowTop = cfg::BAR_H + r * cfg::ROW_H;
-        int32_t base = rowTop + (cfg::ROW_H + FONT_BIG.cap) / 2;
+        int32_t base = rowTop + (cfg::ROW_H + FONT_TEXT.cap) / 2;
 
         if (r > 0)
         {
-            fillRect(cfg::MARGIN, rowTop - 1, cfg::W - 2 * cfg::MARGIN, 3, myColours.black);
+            fillRect(cfg::MARGIN, rowTop - 1, cfg::W - 2 * cfg::MARGIN, 3, ink);
         }
 
         const char* route = s.route[r];
@@ -429,31 +442,35 @@ static void renderBoard(const Screen& s, const bool inverted[DISPLAY_ROWS])
 
         if (route[0] != '\0')
         {
-            drawRoute(cfg::MARGIN, rowTop, route, s.gpsLost[r]);
+            drawRoute(cfg::MARGIN, rowTop, route, s.gpsLost[r], ink, paper);
         }
         else
         {
-            drawDash(cfg::MARGIN, base, myColours.black);
+            drawDash(cfg::MARGIN, base, ink);
         }
 
         if (eta[0] == '\0')
         {
-            drawDash(cfg::W - cfg::MARGIN - cfg::DASH_W, base, myColours.black);
+            drawDash(cfg::W - cfg::MARGIN - cfg::DASH_W, base, ink);
             continue;
         }
 
         // A 4-character route and a 6-character ETA fit side by side with room to spare.
-        if (inverted != nullptr && inverted[r])
+        drawEtaRight(cfg::W - cfg::MARGIN, base, eta, ink);
+    }
+
+    // Closing lines in the strip below the rows: the first full width like the
+    // dividers, each next one CLOSING_STEP shorter, centred.
+    {
+        int32_t stripTop = cfg::BAR_H + DISPLAY_ROWS * cfg::ROW_H;
+        int32_t height = cfg::CLOSING_LINES * cfg::MORE_LINE_H + (cfg::CLOSING_LINES - 1) * cfg::MORE_GAP;
+        int32_t y = stripTop + (cfg::MORE_STRIP_H - height) / 2;
+        int32_t full = cfg::W - 2 * cfg::MARGIN;
+        for (uint8_t i = 0; i < cfg::CLOSING_LINES; i++)
         {
-            uint16_t w = etaWidth(eta);
-            uint16_t pad = cfg::FLASH_PAD;
-            fillRect(cfg::W - cfg::MARGIN - w - pad, base - FONT_BIG.cap - pad,
-                     w + 2 * pad, FONT_BIG.cap + 2 * pad, myColours.black);
-            drawEtaRight(cfg::W - cfg::MARGIN, base, eta, myColours.white);
-        }
-        else
-        {
-            drawEtaRight(cfg::W - cfg::MARGIN, base, eta, myColours.black);
+            int32_t w = full - i * cfg::CLOSING_STEP;
+            fillRect(cfg::MARGIN + (full - w) / 2, y, w, cfg::MORE_LINE_H, ink);
+            y += cfg::MORE_LINE_H + cfg::MORE_GAP;
         }
     }
 }
@@ -600,7 +617,7 @@ static void renderMessage(const Screen& s)
 struct Request
 {
     Screen screen;
-    bool flash[DISPLAY_ROWS];
+    bool flash;               // minute-change flash (bottom bar inverted) before the board
 };
 
 static SemaphoreHandle_t s_lock = nullptr;   // guards S
@@ -626,6 +643,7 @@ static struct
     DisplayMode mode;         // from temperature + hysteresis (Fast until known)
     bool     forceSlow;       // test hook
     uint32_t fastCount;       // fast updates since the last clean refresh
+    bool     fullRefreshDue;  // first draw after start-up: use one Slow (full) refresh
 } S;
 
 // Health: a panel update or the init in progress. 0 = none. Read without the lock.
@@ -810,6 +828,15 @@ static bool newerRequestWaiting()
     return S.pending;
 }
 
+// A waiting request that would draw something different from `current`. An
+// identical one (e.g. the same board sent again after a fetch) doesn't need to
+// cut the update flash short: it is skipped once this one completes.
+static bool differentRequestWaiting(const Screen& current)
+{
+    Lock l;
+    return S.pending && !sameScreen(S.pendingReq.screen, current);
+}
+
 // One panel update of whatever is in the frame buffer, timed for the health check.
 static void panelUpdate(bool slow, const char* what)
 {
@@ -851,7 +878,7 @@ static bool drawBoardSequence(const Request& req, DisplayMode mode)
 {
     if (mode == DisplayMode::Slow)
     {
-        renderBoard(req.screen, nullptr);
+        renderBoard(req.screen, false);
         panelUpdate(true, "board");
         Lock l;
         S.fastCount = 0;
@@ -868,38 +895,33 @@ static bool drawBoardSequence(const Request& req, DisplayMode mode)
         return false;
     }
 
-    bool anyFlash = false;
-    for (uint8_t r = 0; r < DISPLAY_ROWS; r++)
-    {
-        anyFlash = anyFlash || req.flash[r];
-    }
+    const bool flash = req.flash;
 
-    // Flash: inverted / normal, FLASH_COUNT times. The last normal frame is the final board.
-    if (anyFlash)
+    // Minute-change flash: the new board with the bottom bar inverted, held for
+    // FLASH_HOLD_MS, then the normal board. Fast mode only.
+    if (flash)
     {
-        for (uint8_t k = 0; k < cfg::FLASH_COUNT; k++)
+        renderBoard(req.screen, true);
+        panelUpdate(false, "flash on");
+        if (differentRequestWaiting(req.screen))
         {
-            renderBoard(req.screen, req.flash);
-            panelUpdate(false, "flash on");
-            if (newerRequestWaiting())
-            {
-                return false;
-            }
-            renderBoard(req.screen, nullptr);
-            panelUpdate(false, "flash off");
-            if (newerRequestWaiting())
-            {
-                return false;
-            }
+            return false;
         }
+        delay(cfg::FLASH_HOLD_MS);
+        if (differentRequestWaiting(req.screen))
+        {
+            return false;
+        }
+        renderBoard(req.screen, false);
+        panelUpdate(false, "flash off");
     }
     else
     {
-        renderBoard(req.screen, nullptr);
+        renderBoard(req.screen, false);
         panelUpdate(false, "board");
     }
     Lock l;
-    S.fastCount++;
+    S.fastCount += flash ? 2 : 1;   // ghosting builds up per panel update
     return true;
 }
 
@@ -942,6 +964,10 @@ static void process(const Request& req)
             return;   // already showing this
         }
         mode = effectiveMode();
+        if (mode == DisplayMode::Fast && S.fullRefreshDue)
+        {
+            mode = DisplayMode::Slow;   // the start-up full refresh (ghosting clean-up)
+        }
         powered = S.hwReady;
         tempKnown = S.tempKnown;
         tempC = S.tempC;
@@ -984,6 +1010,10 @@ static void process(const Request& req)
         Lock l;
         S.onScreen = req.screen;
         S.screenKnown = true;
+        if (mode == DisplayMode::Slow)
+        {
+            S.fullRefreshDue = false;
+        }
     }
     else
     {
@@ -1062,6 +1092,9 @@ bool displayInit()
     // content would stay on screen. Make the first fast board start with a
     // clean refresh (messages always do one).
     S.fastCount = cfg::CLEAN_EVERY_N_FAST;
+    // Daily ghosting clean-up: the first draw after start-up is a Slow (full)
+    // refresh, which clears all ghosting. main reboots every night (3:00 AM).
+    S.fullRefreshDue = true;
 
     s_lock = xSemaphoreCreateMutex();
     s_wake = xSemaphoreCreateBinary();
@@ -1193,13 +1226,13 @@ bool displayBoard(const DisplayBoard& board)
     {
         copyField(req.screen.route[r], sizeof(req.screen.route[r]), board.rows[r].route,
                   sizeof(board.rows[r].route), ALLOWED_ROUTE, "route");
-        bool etaOk = copyField(req.screen.eta[r], sizeof(req.screen.eta[r]), board.rows[r].eta,
-                               sizeof(board.rows[r].eta), ALLOWED_ETA, "eta");
-        req.flash[r] = board.rows[r].flash && etaOk;
+        copyField(req.screen.eta[r], sizeof(req.screen.eta[r]), board.rows[r].eta,
+                  sizeof(board.rows[r].eta), ALLOWED_ETA, "eta");
         req.screen.gpsLost[r] = board.rows[r].gpsLost;
     }
     copyField(req.screen.date, sizeof(req.screen.date), board.date, sizeof(board.date), ALLOWED_DATE, "date");
     copyField(req.screen.time, sizeof(req.screen.time), board.time, sizeof(board.time), ALLOWED_TIME, "time");
+    req.flash = board.flash;
 
     {
         Lock l;

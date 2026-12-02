@@ -15,7 +15,7 @@
 // Types
 // ---------------------------------------------------------------------------
 
-constexpr int DISPLAY_ROWS = 4;
+constexpr int DISPLAY_ROWS = 5;
 
 // Fast  = normal refresh (0..50 C).
 // Slow  = full refresh, up to ~30 s when cold (-15..60 C).
@@ -25,16 +25,17 @@ enum class DisplayMode : uint8_t { Fast, Slow, Blocked };
 struct DisplayRow {
     char route[5];   // 1-4 chars, A-Z 0-9           e.g. "2022", "202A"
     char eta[7];     // 1-6 chars, A-Z 0-9 space +   e.g. "7 MIN", "12 MIN", "NOW"
-    bool flash;      // true only when this bus's ETA changed since the last board
     bool gpsLost;    // true = GPS-lost icon at the top right of the route
 };
 
 struct DisplayBoard {
     DisplayRow rows[DISPLAY_ROWS];
-    uint8_t    rowCount;       // 0-4; rows not sent are drawn as long dashes
+    uint8_t    rowCount;       // 0-DISPLAY_ROWS; rows not sent are drawn as long dashes
     char       date[7];        // 1-6 chars, A-Z 0-9 space      e.g. "NOV 9", "NOV 10"
     char       time[9];        // 1-8 chars, 0-9 : space A M P  e.g. "2:10 PM"
     uint32_t   validForSec;    // board expires after this; 0 = display default
+    bool       flash;          // true = show the bottom bar inverted (white, black text)
+                               // for a moment first: the minute-change flash. Fast mode only.
 };
 
 // Field rules: an invalid field (empty, too long, or with other characters) is
