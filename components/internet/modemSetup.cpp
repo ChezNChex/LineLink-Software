@@ -497,6 +497,10 @@ bool modemSetup(){
     return true;
 }
 
+// Fetches that bring no fresh page, in a row, before the old page's times stop
+// being shown as live.
+static const int STALE_AFTER_MISSED_FETCHES = 2;
+
 void getData(busArray& array) {
     //if(!httpGet(HTTP_GET_ENDPOINT)) {
     //  ESP_LOGE(TAG, "HTTP GET failed");
@@ -515,13 +519,18 @@ void getData(busArray& array) {
       vTaskDelay(pdMS_TO_TICKS(100));
     }
     // No fresh page (the request failed or nothing arrived): the old page is read
-    // again, but its times are no longer live, so they are all marked timetable-only.
+    // again. One miss is tolerated; from the second miss in a row its times are no
+    // longer treated as live, and every bus is marked timetable-only.
+    static int missedFetches = 0;
     bool fresh = http_response_received && !http_request_failed;
+    missedFetches = fresh ? 0 : missedFetches + 1;
+    bool stale = missedFetches >= STALE_AFTER_MISSED_FETCHES;
     if (!fresh) {
-      ESP_LOGW(TAG, "No fresh bus data: showing the previous page as timetable times");
+      ESP_LOGW(TAG, "No fresh bus data (%d in a row): showing the previous page%s", missedFetches,
+               stale ? " as timetable times" : "");
     }
     std::string data ((char*)in_buf);
-    parseData(data, array, !fresh);
+    parseData(data, array, stale);
 }
 
 int receiveDataUsage(){
