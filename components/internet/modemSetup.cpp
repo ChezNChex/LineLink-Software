@@ -497,11 +497,55 @@ bool modemSetup(){
     return true;
 }
 
-// Fetches that bring no fresh page, in a row, before the old page's times stop
-// being shown as live.
-static const int STALE_AFTER_MISSED_FETCHES = 2;
+// --- Internet time (NTP) ------------------------------------------------------
+// The modem only gets network time when it registers, then keeps its own clock,
+// which drifts. AT+SQNNTP (Sequans AT manual, "Time synchronisation with NTP")
+// makes the modem fetch the time from an NTP server and set its clock, to about
+// a second. Mode 2 = on demand, in the background; the final 1 = set the clock.
+static const char NTP_COMMAND[] = "AT+SQNNTP=2,\"pool.ntp.org\",1";
+static const int  NTP_MAX_REFUSALS = 3;        // refused this often in a row: stop asking until reboot
 
-void getData(busArray& array) {
+static volatile int  ntpResult = 0;            // 1 accepted, -1 refused, 0 nothing new
+static volatile int  ntpRefusals = 0;
+static volatile bool ntpPending = false;
+
+static void ntpCallback(const WalterModemRsp* rsp, void* args)
+{
+    if (rsp->result == WALTER_MODEM_STATE_OK) {
+        ntpRefusals = 0;
+        ntpResult = 1;
+        ESP_LOGI(CLOCK, "NTP time sync accepted by the modem");
+    } else {
+        ntpRefusals = ntpRefusals + 1;
+        ntpResult = -1;
+        ESP_LOGW(CLOCK, "NTP time sync refused by the modem (%d in a row)", (int) ntpRefusals);
+    }
+    ntpPending = false;
+}
+
+bool requestNtpSync()
+{
+    static WalterModemRsp ntpRsp;
+    if (ntpRefusals >= NTP_MAX_REFUSALS || ntpPending) {
+        return false;    // switched off after repeated refusals, or one is still in progress
+    }
+    ntpPending = true;
+    ntpRsp = {};
+    if (!modem.sendCmd(NTP_COMMAND, "OK", &ntpRsp, ntpCallback, nullptr)) {
+        ntpPending = false;
+        return false;
+    }
+    return true;
+}
+
+int takeNtpResult()
+{
+    int result = ntpResult;
+    ntpResult = 0;
+    return result;
+}
+
+bool getData(busArray& array, int missesBeforeStale) {
     //if(!httpGet(HTTP_GET_ENDPOINT)) {
     //  ESP_LOGE(TAG, "HTTP GET failed");
     //}
@@ -519,18 +563,19 @@ void getData(busArray& array) {
       vTaskDelay(pdMS_TO_TICKS(100));
     }
     // No fresh page (the request failed or nothing arrived): the old page is read
-    // again. One miss is tolerated; from the second miss in a row its times are no
-    // longer treated as live, and every bus is marked timetable-only.
+    // again. After `missesBeforeStale` misses in a row its times are no longer
+    // treated as live, and every bus is marked timetable-only.
     static int missedFetches = 0;
     bool fresh = http_response_received && !http_request_failed;
     missedFetches = fresh ? 0 : missedFetches + 1;
-    bool stale = missedFetches >= STALE_AFTER_MISSED_FETCHES;
+    bool stale = missedFetches >= missesBeforeStale;
     if (!fresh) {
       ESP_LOGW(TAG, "No fresh bus data (%d in a row): showing the previous page%s", missedFetches,
                stale ? " as timetable times" : "");
     }
     std::string data ((char*)in_buf);
     parseData(data, array, stale);
+    return fresh;
 }
 
 int receiveDataUsage(){

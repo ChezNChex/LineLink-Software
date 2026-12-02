@@ -21,7 +21,20 @@
 #define MAX_BUFFER_SIZE 20000
 
 bool modemSetup();
-void getData(busArray& array);
+// Fetches the stop's page and fills `array`. When this many fetches in a row
+// bring no fresh page, the old page's times stop being shown as live (every bus
+// is marked timetable-only) until a fresh page arrives. Returns true if this
+// fetch brought a fresh page.
+bool getData(busArray& array, int missesBeforeStale = 2);
+
+// Asks the modem to set its clock from an internet time server (NTP). Returns
+// at once: the modem does it in the background, and the once-a-minute clock
+// check then follows the corrected modem clock. Does nothing if earlier
+// requests kept being refused. Returns false if no request was sent.
+bool requestNtpSync();
+// Result of the latest request, read once: 1 = accepted by the modem,
+// -1 = refused, 0 = nothing new.
+int takeNtpResult();
 void espPrint(char chr);
 int receiveDataUsage();
 void modemLightSleep(int sec, bool sleep);

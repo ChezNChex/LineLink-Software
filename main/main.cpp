@@ -184,8 +184,33 @@ static void logBuses(){
     }
 }
 
+// A bus due later than this is not shown on the board (as MAX_ETA_MIN in
+// display_adapter.cpp), so it does not count as nearby.
+static const int NEARBY_ETA_MIN = 120;
+
+// Internet time (NTP) for the modem's clock, about once an hour. The first
+// request comes a couple of minutes after start-up.
+static const int NTP_EVERY_MIN = 60;
+static int minutesSinceNtp = NTP_EVERY_MIN - 2;
+
+static void ntpSyncIfDue(){
+    int result = takeNtpResult();
+    if (result != 0) {
+        fileWrite(result > 0 ? "NTP time sync: accepted by the modem" : "NTP time sync: refused by the modem");
+    }
+    if (++minutesSinceNtp < NTP_EVERY_MIN) {
+        return;
+    }
+    minutesSinceNtp = 0;
+    if (requestNtpSync()) {
+        ESP_LOGI("CLOCK", "NTP time sync requested");
+    }
+}
+
 static void fetchData(){
-    getData(array);
+    // dataCounter is still the interval that led to this fetch. Fetching every
+    // minute, one missed fetch is tolerated; at 2 minutes or slower, none is.
+    bool fresh = getData(array, dataCounter >= 2 ? 1 : 2);
     array.sort();
     logBuses();
 
@@ -201,13 +226,16 @@ static void fetchData(){
                             // Temporary Solution for run time outside of bus transit operation
         dataCounter = 360;   // 6 Hours
         //esp_deep_sleep(21600000000);  // Deep Sleep for 6 hours
+    } else if (array.getETA(0) < 0 || array.getETA(0) > NEARBY_ETA_MIN) {
+        ESP_LOGI("RESULT", "NO BUS NEARBY");
+        dataCounter = 10;    // No bus due within 2 hours (nothing on the board): every 10 minutes
     } else if (array.getETA(0) >= 11) {
         dataCounter = 2;     // Next bus 11+ minutes away: every 2 minutes
-    } else if (array.getETA(0) >= 0) {
-        dataCounter = 1;     // Next bus within 10 minutes: every minute
     } else {
-        ESP_LOGI("RESULT", "NO ARRIVING BUS DETECTED");
-        dataCounter = 1;    // No bus detected
+        dataCounter = 1;     // Next bus within 10 minutes: every minute
+    }
+    if (!fresh && dataCounter < 360) {
+        dataCounter = 1;     // The fetch failed: try again in a minute (not out of hours)
     }
     updateDisplay();        // Display Update on Data Received
     getTimeStamp(timeStamp, &timeinfo);
@@ -264,6 +292,8 @@ extern "C" void app_main(void)
         if (counter >= dataCounter){
             fetchData();
         }
+
+        ntpSyncIfDue();     // after any fetch, so the modem is not busy with it
 
         ESP_LOGI("MAIN", "Counter: %d, Data Counter: %d", counter, dataCounter);
         logTimeStamp();
